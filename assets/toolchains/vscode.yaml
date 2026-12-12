@@ -7,13 +7,15 @@ category: editor
 icon: https://svgl.app/library/vscode.svg
 homepage: https://code.visualstudio.com/
 
+# 版本检查必须走 bin\code.cmd：该脚本以 ELECTRON_RUN_AS_NODE 运行 CLI，
+# 直接执行 Code.exe --version 会唤起编辑器窗口。
 detect:
-  executable: Code.exe
+  executable: 'bin\code.cmd'
   versionArgs: ["--version"]
   versionRegex: '^(\d+\.\d+\.\d+)'
   knownPaths:
-    - '%LOCALAPPDATA%\Programs\Microsoft VS Code\Code.exe'
-    - '%ProgramFiles%\Microsoft VS Code\Code.exe'
+    - '%LOCALAPPDATA%\Programs\Microsoft VS Code\bin\code.cmd'
+    - '%ProgramFiles%\Microsoft VS Code\bin\code.cmd'
   managedBin: ''
 
 version:
@@ -44,9 +46,10 @@ install:
     executable: installer
     args: ['/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART', '/MERGETASKS=!runcode,addtopath']
 
+# 检测路径位于 bin 目录，快捷方式目标回退到上一级安装根目录。
 shortcut:
   name: Visual Studio Code
-  target: Code.exe
+  target: '..\Code.exe'
 
 uninstall:
   displayName: 'Microsoft Visual Studio Code'
