@@ -244,7 +244,7 @@ class ToolDetector {
   String _sourceLabel(String executablePath) {
     final lower = executablePath.toLowerCase();
     if (lower.startsWith(DataPaths.toolchainsDir.toLowerCase())) {
-      return '受管安装（用户级）';
+      return '受管安装（${InstallScope.user.label}）';
     }
     if (lower.contains(r'\program files') || lower.contains(r'\programdata')) {
       return '系统安装';

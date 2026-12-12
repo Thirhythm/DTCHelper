@@ -17,32 +17,17 @@ class SettingsPage extends ConsumerStatefulWidget {
 }
 
 class _SettingsPageState extends ConsumerState<SettingsPage> {
-  late InstallScope _scope;
-  late bool _configureEnv;
-  late bool _autoClearCache;
   int? _cacheSize;
 
   @override
   void initState() {
     super.initState();
-    final settings = ref.read(settingsProvider);
-    _scope = settings.defaultScope;
-    _configureEnv = settings.configureMirrorEnv;
-    _autoClearCache = settings.autoClearDownloadCache;
     _loadCacheSize();
   }
 
   @override
   Widget build(BuildContext context) {
-    // 安装对话框可能修改了安装偏好，回到设置页时同步最新值。
-    ref.listen<AppSettings>(settingsProvider, (previous, next) {
-      setState(() {
-        _scope = next.defaultScope;
-        _configureEnv = next.configureMirrorEnv;
-        _autoClearCache = next.autoClearDownloadCache;
-      });
-    });
-
+    final settings = ref.watch(settingsProvider);
     final openDirectory = ref.read(openDirectoryProvider);
     final busy = ref.watch(taskQueueProvider.select((state) => state.isBusy));
     ref.listen<TaskQueueState>(taskQueueProvider, (previous, next) {
@@ -50,19 +35,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     });
     return ScaffoldPage(
       padding: const EdgeInsets.fromLTRB(24, 12, 24, 0),
-      header: PageHeader(
-        title: const Text('设置'),
-        commandBar: CommandBar(
-          mainAxisAlignment: MainAxisAlignment.end,
-          primaryItems: [
-            CommandBarButton(
-              icon: const Icon(FluentIcons.save, size: 14),
-              label: const Text('保存'),
-              onPressed: _save,
-            ),
-          ],
-        ),
-      ),
+      header: const PageHeader(title: Text('设置')),
       content: SingleChildScrollView(
         padding: const EdgeInsets.only(top: 8, bottom: 24),
         child: Column(
@@ -72,23 +45,33 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
               title: '安装偏好',
               children: [
                 RadioGroup<InstallScope>(
-                  groupValue: _scope,
+                  groupValue: settings.defaultScope,
                   onChanged: (value) {
-                    if (value != null) setState(() => _scope = value);
+                    if (value != null) {
+                      _update((settings) => settings.copyWith(defaultScope: value));
+                    }
                   },
                   child: Column(
                     crossAxisAlignment: CrossAxisAlignment.start,
-                    children: const [
-                      RadioButton(value: InstallScope.user, content: Text('用户级')),
-                      SizedBox(height: 4),
-                      RadioButton(value: InstallScope.system, content: Text('系统级')),
+                    children: [
+                      RadioButton(
+                        value: InstallScope.user,
+                        content: Text(InstallScope.user.label),
+                      ),
+                      const SizedBox(height: 4),
+                      RadioButton(
+                        value: InstallScope.system,
+                        content: Text(InstallScope.system.label),
+                      ),
                     ],
                   ),
                 ),
                 const SizedBox(height: 8),
                 Checkbox(
-                  checked: _configureEnv,
-                  onChanged: (value) => setState(() => _configureEnv = value ?? false),
+                  checked: settings.configureMirrorEnv,
+                  onChanged: (value) => _update(
+                    (settings) => settings.copyWith(configureMirrorEnv: value ?? false),
+                  ),
                   content: const Text('默认配置包管理器软件源'),
                 ),
               ],
@@ -136,8 +119,10 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 ),
                 const SizedBox(height: 8),
                 ToggleSwitch(
-                  checked: _autoClearCache,
-                  onChanged: (value) => setState(() => _autoClearCache = value),
+                  checked: settings.autoClearDownloadCache,
+                  onChanged: (value) => _update(
+                    (settings) => settings.copyWith(autoClearDownloadCache: value),
+                  ),
                   content: const Text('任务结束后自动清除缓存'),
                 ),
               ],
@@ -179,14 +164,8 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
     );
   }
 
-  Future<void> _save() async {
-    await ref.read(settingsProvider.notifier).update(
-          (settings) => settings.copyWith(
-            defaultScope: _scope,
-            configureMirrorEnv: _configureEnv,
-            autoClearDownloadCache: _autoClearCache,
-          ),
-        );
+  void _update(AppSettings Function(AppSettings settings) change) {
+    ref.read(settingsProvider.notifier).update(change);
   }
 
   Future<void> _loadCacheSize() async {

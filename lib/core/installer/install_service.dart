@@ -496,9 +496,11 @@ class InstallService {
       if (code == 3010 || code == 1641) {
         context.warning('安装完成，需要重启系统生效');
       } else if (code != 0) {
-        throw Exception('系统级安装失败，安装程序退出码 $code');
+        throw Exception(
+          '${InstallScope.system.label} 安装失败，安装程序退出码 $code',
+        );
       }
-      context.success('系统级安装程序执行完成');
+      context.success('${InstallScope.system.label} 安装程序执行完成');
     }
 
     await _verifyAfterInstaller(tool, context);
@@ -604,7 +606,9 @@ if (\$p.ExitCode -ne 0) { exit \$p.ExitCode }
         timeout: const Duration(minutes: 45),
       );
       if (code != 0) {
-        throw Exception('系统级 ${tool.name} 安装失败，退出码 $code');
+        throw Exception(
+          '${InstallScope.system.label} ${tool.name} 安装失败，退出码 $code',
+        );
       }
       await _verify(
         tool,

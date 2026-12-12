@@ -17,8 +17,8 @@ enum ToolCategory {
 
 /// 安装范围。
 enum InstallScope {
-  user('用户级', '安装到当前用户目录，无需管理员权限'),
-  system('系统级', '安装到系统目录，需要管理员权限（UAC）');
+  user('User', '安装到当前用户目录，无需管理员权限'),
+  system('System', '安装到系统目录，需要管理员权限（UAC）');
 
   const InstallScope(this.label, this.description);
   final String label;

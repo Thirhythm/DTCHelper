@@ -361,7 +361,9 @@ if (Test-Path -LiteralPath \$base) { Remove-Item -LiteralPath \$base -Recurse -F
         timeout: const Duration(minutes: 20),
       );
       if (code != 0) {
-        throw Exception('系统级 ${tool.name} 卸载失败，退出码 $code');
+        throw Exception(
+          '${InstallScope.system.label} ${tool.name} 卸载失败，退出码 $code',
+        );
       }
       context.success('已删除 $base');
     }

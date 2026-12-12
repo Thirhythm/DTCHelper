@@ -103,6 +103,9 @@ class AppSettings {
 class SettingsNotifier extends Notifier<AppSettings> {
   final File _file = File(DataPaths.settingsFile);
 
+  /// 串行化写入，避免连续修改时并发写坏 settings.json。
+  Future<void> _lastWrite = Future<void>.value();
+
   @override
   AppSettings build() => const AppSettings();
 
@@ -121,9 +124,14 @@ class SettingsNotifier extends Notifier<AppSettings> {
     state = settings;
   }
 
-  Future<void> save() async {
-    await _file.parent.create(recursive: true);
-    await _file.writeAsString(const JsonEncoder.withIndent('  ').convert(state.toJson()));
+  Future<void> save() {
+    final content = const JsonEncoder.withIndent('  ').convert(state.toJson());
+    final write = _lastWrite.then((_) async {
+      await _file.parent.create(recursive: true);
+      await _file.writeAsString(content);
+    });
+    _lastWrite = write.catchError((_) {});
+    return write;
   }
 
   Future<void> update(AppSettings Function(AppSettings settings) change) async {

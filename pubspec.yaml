@@ -1,7 +1,7 @@
 name: dtchelper
 description: "开发者工具链检测、安装与配置助手"
 publish_to: 'none'
-version: 0.2.0+2
+version: 0.2.2+3
 
 environment:
   sdk: ^3.14.0

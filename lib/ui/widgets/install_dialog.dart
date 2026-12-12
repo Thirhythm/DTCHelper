@@ -53,6 +53,21 @@ class _InstallToolDialogState extends ConsumerState<InstallToolDialog> {
 
   ToolDefinition get _tool => widget.info.definition;
 
+  /// 安装方式展示名：按实际安装模式命名，多种范围同模式时追加范围以便区分。
+  String _methodLabel(InstallScope scope) {
+    final mode = _tool.installFor(scope)?.mode;
+    final label = switch (mode) {
+      InstallMode.portable => '便携式',
+      InstallMode.installer => '安装器',
+      InstallMode.manager => '包管理器',
+      null => scope.label,
+    };
+    final sameMode = _tool.installScopes
+        .where((item) => _tool.installFor(item)?.mode == mode)
+        .length;
+    return sameMode > 1 ? '$label（${scope.label}）' : label;
+  }
+
   @override
   void initState() {
     super.initState();
@@ -400,7 +415,7 @@ class _InstallToolDialogState extends ConsumerState<InstallToolDialog> {
                     padding: const EdgeInsets.only(bottom: 4),
                     child: RadioButton(
                       value: scope,
-                      content: Text(scope.label),
+                      content: Text(_methodLabel(scope)),
                     ),
                   ),
               ],

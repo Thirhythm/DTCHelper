@@ -135,7 +135,7 @@ class FlowEngine {
         final target = p.normalize(_resolve(step.getString('path') ?? '', variables));
         final scope = _scope(step.getString('scope'));
         if (scope == InstallScope.system) {
-          context.log('系统级 PATH 修改将请求管理员权限');
+          context.log('${scope.label} PATH 修改将请求管理员权限');
         }
         if (action == 'add') {
           await environment.addToPath([target], scope: scope);
