@@ -7,9 +7,9 @@ Windows 桌面端的开发者工具链助手：检测本机环境，安装与升
 ## 功能
 
 - **工具链检测**：扫描受管安装目录、常见安装路径与 PATH，读取版本并区分「已安装 / 可升级 / 未安装」。
-- **安装与升级**：支持用户级（免管理员）与系统级（UAC 提权）两种范围，可指定历史版本；同一工具只保留一个版本。
+- **安装与升级**：支持用户级（免管理员）与系统级（UAC 提权）两种范围，可指定历史版本；同一工具只保留一个版本。安装对话框按「安装配置 → 镜像配置 → 扩展选项」分步引导，无对应内容的步骤自动跳过。
 - **后台任务**：下载（含进度显示与系统代理识别）、解压、执行命令均在任务队列中运行，可实时查看日志，支持取消。
-- **多下载源**：每个工具内置 npmmirror、清华 TUNA、阿里云、goproxy.cn 等镜像，安装时可切换或填写自定义镜像；可为工具写入镜像环境变量（如 `NPM_CONFIG_REGISTRY`）。
+- **多下载源与软件源**：每个工具内置 npmmirror、清华 TUNA、阿里云、goproxy.cn 等下载镜像，安装时可切换或填写自定义镜像；包管理器软件源（如 npm registry、pip index、GOPROXY）可单独选择或选择不配置。
 - **YAML 工具配置**：内置 46 个工具链配置，支持在用户目录放置自定义 YAML 覆盖或新增工具，加载时做结构校验。
 - **自定义流程**：导入 YAML 流程文件并执行下载、解压、命令、PATH、环境变量等步骤，流程同样做 Schema 校验。
 - **扩展与附加组件**：安装编辑器时可一并安装语言扩展（如 VS Code 中文语言包并静默设置 `locale`），安装 Godot 时可附带导出模板。
@@ -41,7 +41,7 @@ Windows 桌面端的开发者工具链助手：检测本机环境，安装与升
 
 - **首页**：只展示本应用安装过的工具链，显示状态、版本、路径，支持升级、重装、打开目录、卸载。
 - **工具链安装**：展示全部内置与自定义工具，页面下方可展开「自定义流程」区域，导入、运行、删除流程。
-- **设置**：默认安装范围、镜像环境变量、工具链配置重载、下载缓存清理、本地目录入口。
+- **设置**：默认安装范围、默认软件源配置、工具链配置重载、下载缓存清理、本地目录入口。
 - **底部任务栏**：显示任务队列与实时日志。
 
 ## 环境要求
@@ -185,8 +185,16 @@ install:
 uninstall:
   displayName: 'Node.js'
 
-mirrorEnv:
-  NPM_CONFIG_REGISTRY: 'https://registry.npmmirror.com'
+packageSources:
+  - id: npmmirror
+    name: 'npmmirror 淘宝源'
+    default: true
+    env:
+      NPM_CONFIG_REGISTRY: 'https://registry.npmmirror.com'
+  - id: official
+    name: 'npm 官方源'
+    env:
+      NPM_CONFIG_REGISTRY: 'https://registry.npmjs.org'
 
 mirrors:
   - id: npmmirror
@@ -207,6 +215,7 @@ defaultMirror: npmmirror
 - **扩展**（`extensions`）：声明 id、展示名、是否默认勾选、适用的语言工具链 `languages` 以及生效后写入的 `locale` / `localeFile`。
 - **附加组件**（`addons`）：声明名称、下载地址、目标目录，可在安装时勾选一并安装（如 Godot 导出模板）。
 - **镜像**：`mirrors` 可写成列表或 `id: {...}` 映射；仅配置单一官方源时不显示下载源选择。
+- **软件源**（`packageSources`）：每个软件源声明 `name`、是否默认（`default`）与 `env` 环境变量映射，安装时在「镜像配置」步骤选择其一或「不配置」；未声明时兼容旧的 `mirrorEnv` 写法。
 - **卸载**：`uninstall` 支持 `displayName`（注册表匹配）、`args`、`script`（自定义 PowerShell）与 `envKeys`。
 - 支持标量代替单元素列表（如 `versionArgs: "--version"`、`urls:` 单条地址）。
 

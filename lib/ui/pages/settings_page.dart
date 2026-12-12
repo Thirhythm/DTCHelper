@@ -89,7 +89,7 @@ class _SettingsPageState extends ConsumerState<SettingsPage> {
                 Checkbox(
                   checked: _configureEnv,
                   onChanged: (value) => setState(() => _configureEnv = value ?? false),
-                  content: const Text('自动配置镜像环境变量'),
+                  content: const Text('默认配置包管理器软件源'),
                 ),
               ],
             ),

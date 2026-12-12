@@ -26,7 +26,7 @@ class ToolDefinition {
     this.versionRegex,
     this.detectVersion = true,
     this.defaultMirrorId,
-    this.mirrorEnv = const {},
+    this.packageSources = const [],
     this.extensions = const [],
     this.addons = const [],
     this.extensionArgs = const [],
@@ -84,8 +84,8 @@ class ToolDefinition {
   /// 安装器类工具的卸载配置。
   final UninstallSpec? uninstall;
 
-  /// 安装后可选的国内镜像环境变量。
-  final Map<String, String> mirrorEnv;
+  /// 安装后可选的包管理器软件源。
+  final List<PackageSource> packageSources;
 
   /// 安装完成后可选安装的编辑器扩展。
   final List<ToolExtension> extensions;
@@ -135,6 +135,14 @@ class ToolDefinition {
 
   /// 是否有可切换的镜像源；仅配置单一官方源时安装时不展示选择。
   bool get hasMirrorChoice => mirrors.length > 1;
+
+  /// 默认包管理器软件源；未标记 default 时取第一项。
+  PackageSource? get defaultPackageSource {
+    for (final source in packageSources) {
+      if (source.defaultEnabled) return source;
+    }
+    return packageSources.isEmpty ? null : packageSources.first;
+  }
 
   /// 是否为编辑器。
   bool get isEditor => category == ToolCategory.editor;

@@ -72,9 +72,23 @@ uninstall:
   displayName: 'Python 3'
   args: ['/uninstall', '/quiet']
 
-mirrorEnv:
-  PIP_INDEX_URL: 'https://pypi.tuna.tsinghua.edu.cn/simple'
-  PIP_TRUSTED_HOST: 'pypi.tuna.tsinghua.edu.cn'
+packageSources:
+  - id: tuna
+    name: '清华 TUNA'
+    default: true
+    env:
+      PIP_INDEX_URL: 'https://pypi.tuna.tsinghua.edu.cn/simple'
+      PIP_TRUSTED_HOST: 'pypi.tuna.tsinghua.edu.cn'
+  - id: aliyun
+    name: '阿里云'
+    env:
+      PIP_INDEX_URL: 'https://mirrors.aliyun.com/pypi/simple/'
+      PIP_TRUSTED_HOST: 'mirrors.aliyun.com'
+  - id: official
+    name: 'PyPI 官方源'
+    env:
+      PIP_INDEX_URL: 'https://pypi.org/simple'
+      PIP_TRUSTED_HOST: 'pypi.org'
 
 mirrors:
   - id: npmmirror

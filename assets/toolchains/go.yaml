@@ -61,8 +61,20 @@ install:
 uninstall:
   displayName: 'Go Programming Language'
 
-mirrorEnv:
-  GOPROXY: 'https://goproxy.cn,direct'
+packageSources:
+  - id: goproxy-cn
+    name: 'goproxy.cn'
+    default: true
+    env:
+      GOPROXY: 'https://goproxy.cn,direct'
+  - id: aliyun
+    name: '阿里云'
+    env:
+      GOPROXY: 'https://mirrors.aliyun.com/goproxy/,direct'
+  - id: official
+    name: '官方源'
+    env:
+      GOPROXY: 'https://proxy.golang.org,direct'
 
 mirrors:
   - id: aliyun

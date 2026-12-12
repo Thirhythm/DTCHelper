@@ -69,9 +69,28 @@ install:
       RUSTUP_UPDATE_ROOT: '{{mirror}}/rustup'
     baseDir: '%ProgramData%\dtcHelper\rust'
 
-mirrorEnv:
-  RUSTUP_DIST_SERVER: '{{mirror}}'
-  RUSTUP_UPDATE_ROOT: '{{mirror}}/rustup'
+packageSources:
+  - id: follow-mirror
+    name: '跟随下载源'
+    default: true
+    env:
+      RUSTUP_DIST_SERVER: '{{mirror}}'
+      RUSTUP_UPDATE_ROOT: '{{mirror}}/rustup'
+  - id: rsproxy
+    name: '字节 rsproxy'
+    env:
+      RUSTUP_DIST_SERVER: 'https://rsproxy.cn'
+      RUSTUP_UPDATE_ROOT: 'https://rsproxy.cn/rustup'
+  - id: tuna
+    name: '清华 TUNA'
+    env:
+      RUSTUP_DIST_SERVER: 'https://mirrors.tuna.tsinghua.edu.cn/rustup'
+      RUSTUP_UPDATE_ROOT: 'https://mirrors.tuna.tsinghua.edu.cn/rustup/rustup'
+  - id: official
+    name: '官方源'
+    env:
+      RUSTUP_DIST_SERVER: 'https://static.rust-lang.org'
+      RUSTUP_UPDATE_ROOT: 'https://static.rust-lang.org/rustup'
 
 addons:
   - id: cargo-mirror

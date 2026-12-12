@@ -33,7 +33,7 @@ class InstallRequest {
     required this.tool,
     required this.scope,
     required this.mirror,
-    this.configureEnv = true,
+    this.packageSource,
     this.version,
     this.downloadUrl,
     this.extensions = const [],
@@ -46,7 +46,9 @@ class InstallRequest {
   final ToolDefinition tool;
   final InstallScope scope;
   final MirrorOption mirror;
-  final bool configureEnv;
+
+  /// 安装后需要写入的包管理器软件源；为空表示不配置。
+  final PackageSource? packageSource;
   final String? version;
 
   /// 版本目录中携带的精确下载地址（无模板工具使用）。
@@ -198,8 +200,15 @@ class InstallService {
       await extensions.install(editor, request.editorExtensions, context);
     }
 
-    if (request.configureEnv && tool.mirrorEnv.isNotEmpty) {
-      await _configureMirrorEnvironment(tool, request.mirror, context);
+    final packageSource = request.packageSource;
+    if (packageSource != null) {
+      await _configurePackageSource(
+        tool,
+        request.mirror,
+        packageSource,
+        version,
+        context,
+      );
     }
 
     for (final warning in tool.installWarnings) {
@@ -755,17 +764,20 @@ if (\$p.ExitCode -ne 0) { exit \$p.ExitCode }
   String _systemToolCurrentDir(String toolId) =>
       p.join(_systemToolchainsDir(toolId), 'current');
 
-  Future<void> _configureMirrorEnvironment(
+  Future<void> _configurePackageSource(
     ToolDefinition tool,
     MirrorOption mirror,
+    PackageSource source,
+    String version,
     TaskContext context,
   ) async {
-    context.log('配置 ${tool.name} 国内镜像环境变量');
+    context.log('配置 ${tool.name} 软件源：${source.name}');
     final variables = {
       ...tool.builtinVariables,
       'mirror': PathUtils.trimUrl(mirror.baseUrl),
+      ...tool.versionVariables(version),
     };
-    for (final entry in tool.mirrorEnv.entries) {
+    for (final entry in source.env.entries) {
       final value = renderTemplate(entry.value, variables);
       await environment.setVariable(entry.key, value, InstallScope.user);
       context.log('${entry.key}=$value');

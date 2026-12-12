@@ -56,8 +56,20 @@ install:
       from: php.ini-development
       to: php.ini
 
-mirrorEnv:
-  COMPOSER_REPO_PACKAGIST: 'https://mirrors.aliyun.com/composer/'
+packageSources:
+  - id: aliyun
+    name: '阿里云 Composer'
+    default: true
+    env:
+      COMPOSER_REPO_PACKAGIST: 'https://mirrors.aliyun.com/composer/'
+  - id: tuna
+    name: '清华 TUNA Composer'
+    env:
+      COMPOSER_REPO_PACKAGIST: 'https://mirrors.tuna.tsinghua.edu.cn/composer/'
+  - id: official
+    name: 'Composer 官方源'
+    env:
+      COMPOSER_REPO_PACKAGIST: 'https://repo.packagist.org'
 
 mirrors:
   - id: huawei

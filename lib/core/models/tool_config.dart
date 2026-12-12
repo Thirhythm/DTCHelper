@@ -200,6 +200,28 @@ class ToolExtension {
   final List<String> languages;
 }
 
+/// 包管理器软件源（安装后可选的镜像配置，如 npm registry、pip index）。
+class PackageSource {
+  const PackageSource({
+    required this.id,
+    required this.name,
+    this.defaultEnabled = false,
+    this.env = const {},
+  });
+
+  /// 软件源标识。
+  final String id;
+
+  /// 安装对话框中展示的名称。
+  final String name;
+
+  /// 是否默认选中。
+  final bool defaultEnabled;
+
+  /// 该软件源需要写入的环境变量，值支持模板变量。
+  final Map<String, String> env;
+}
+
 /// 安装时可选的附加组件（如 Godot 导出模板、Ruby 的 MSYS2 工具链）。
 class ToolAddon {
   const ToolAddon({

@@ -49,8 +49,16 @@ install:
   user:
     mode: portable
 
-mirrorEnv:
-  BUN_CONFIG_REGISTRY: 'https://registry.npmmirror.com'
+packageSources:
+  - id: npmmirror
+    name: 'npmmirror 淘宝源'
+    default: true
+    env:
+      BUN_CONFIG_REGISTRY: 'https://registry.npmmirror.com'
+  - id: official
+    name: 'npm 官方源'
+    env:
+      BUN_CONFIG_REGISTRY: 'https://registry.npmjs.org'
 
 mirrors:
   - id: npmmirror

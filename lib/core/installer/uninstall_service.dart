@@ -430,19 +430,29 @@ if (Test-Path -LiteralPath \$base) { Remove-Item -LiteralPath \$base -Recurse -F
       }
     }
 
-    for (final entry in tool.mirrorEnv.entries) {
+    // 收集所有软件源声明的环境变量取值，兼容带 {{mirror}} 的模板。
+    final envCandidates = <String, Set<String>>{};
+    for (final source in tool.packageSources) {
+      for (final entry in source.env.entries) {
+        final candidates = envCandidates.putIfAbsent(entry.key, () => <String>{});
+        candidates.add(entry.value.trim());
+        for (final mirror in tool.mirrors) {
+          try {
+            candidates.add(
+              renderTemplate(entry.value, {
+                ...tool.builtinVariables,
+                'mirror': PathUtils.trimUrl(mirror.baseUrl),
+              }).trim(),
+            );
+          } catch (_) {
+            // 模板变量无法渲染时忽略该候选值。
+          }
+        }
+      }
+    }
+    for (final entry in envCandidates.entries) {
       final value = await environment.getVariable(entry.key, InstallScope.user);
-      if (value == null) continue;
-      // 与安装时一致地按各镜像渲染模板，兼容带 {{mirror}} 的声明。
-      final candidates = <String>{
-        entry.value.trim(),
-        for (final mirror in tool.mirrors)
-          renderTemplate(entry.value, {
-            ...tool.builtinVariables,
-            'mirror': PathUtils.trimUrl(mirror.baseUrl),
-          }).trim(),
-      };
-      if (!candidates.contains(value.trim())) continue;
+      if (value == null || !entry.value.contains(value.trim())) continue;
       await environment.removeVariable(entry.key, InstallScope.user);
       context.log('已删除用户环境变量 ${entry.key}');
     }

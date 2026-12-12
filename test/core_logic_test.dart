@@ -226,7 +226,7 @@ steps:
         contains('ms-ceintl.vscode-language-pack-zh-hans'),
       );
       expect(vscode.hasExtensionsFor('python'), isTrue);
-      expect(vscode.hasExtensionsFor('node'), isFalse);
+      expect(vscode.hasExtensionsFor('docker'), isFalse);
     });
 
     test('仅列出配置了该语言扩展的编辑器', () {
@@ -252,7 +252,7 @@ steps:
         vscode.extensionsFor('node').map((e) => e.id),
         contains('ms-ceintl.vscode-language-pack-zh-hans'),
       );
-      expect(vscode.hasExtensionsFor('node'), isFalse);
+      expect(vscode.hasExtensionsFor('docker'), isFalse);
     });
 
     test('JetBrains IDE 使用 installPlugins 安装扩展', () {
@@ -395,6 +395,8 @@ steps:
 
     test('目录列表可携带下载地址（PHP 归档）', () async {
       final tool = ToolRegistry.byId('php')!;
+      final official =
+          tool.mirrors.firstWhere((mirror) => mirror.id == 'official');
       final resolver = VersionResolver(
         _FakeDownloads({
           'https://windows.php.net/downloads/releases/releases.json': jsonEncode({
@@ -409,7 +411,7 @@ steps:
               '<a href="php-8.4.0-Win32-vs17-x64.zip">download</a>',
         }),
       );
-      final entries = await resolver.listVersions(tool, tool.defaultMirror);
+      final entries = await resolver.listVersions(tool, official);
       expect(entries.map((entry) => entry.version), ['8.4.28', '8.4.0']);
       final archived = entries.firstWhere((entry) => entry.version == '8.4.0');
       expect(

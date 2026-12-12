@@ -91,7 +91,11 @@ class ToolConfigParser {
     final install = _parseInstall(map['install'], errors);
     final uninstall = _parseUninstall(map['uninstall']);
     final shortcut = _parseShortcut(map['shortcut'], errors);
-    final mirrorEnv = _parseStringMap(map['mirrorEnv'], errors, 'mirrorEnv');
+    final packageSources = _parsePackageSources(
+      map['packageSources'],
+      map['mirrorEnv'],
+      errors,
+    );
     final extensions = _parseExtensions(map['extensions'], errors);
     final addons = _parseAddons(map['addons'], errors);
     final extensionArgs = YamlValue.stringList(map['extensionArgs']);
@@ -160,7 +164,7 @@ class ToolConfigParser {
       artifacts: artifacts,
       install: install,
       uninstall: uninstall,
-      mirrorEnv: mirrorEnv,
+      packageSources: packageSources,
       extensions: extensions,
       addons: addons,
       extensionArgs: extensionArgs,
@@ -590,6 +594,47 @@ class ToolConfigParser {
     }
     errors.add('$context 必须是列表或映射');
     return const [];
+  }
+
+  /// 包管理器软件源；未声明时兼容旧的单一 `mirrorEnv` 写法。
+  static List<PackageSource> _parsePackageSources(
+    Object? raw,
+    Object? legacyEnv,
+    List<String> errors,
+  ) {
+    final result = <PackageSource>[];
+    for (final map in _namedEntries(raw, errors, 'packageSources')) {
+      final id = YamlValue.text(map['id']) ?? '';
+      if (id.isEmpty) {
+        errors.add('packageSources 项缺少 id');
+        continue;
+      }
+      final env = _parseStringMap(map['env'], errors, 'packageSources.$id.env');
+      if (env.isEmpty) {
+        errors.add('packageSources.$id 缺少 env');
+        continue;
+      }
+      result.add(
+        PackageSource(
+          id: id,
+          name: YamlValue.text(map['name']) ?? id,
+          defaultEnabled: YamlValue.boolValue(map['default']) ?? false,
+          env: env,
+        ),
+      );
+    }
+    if (result.isNotEmpty) return result;
+
+    final env = _parseStringMap(legacyEnv, errors, 'mirrorEnv');
+    if (env.isEmpty) return const [];
+    return [
+      PackageSource(
+        id: 'mirrorEnv',
+        name: '国内镜像',
+        defaultEnabled: true,
+        env: env,
+      ),
+    ];
   }
 
   static List<ToolExtension> _parseExtensions(
