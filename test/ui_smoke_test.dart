@@ -27,7 +27,7 @@ void main() {
       isEmpty,
       reason: loadResult.issues.map((issue) => issue.toString()).join('\n'),
     );
-    expect(loadResult.toolCount, 47);
+    expect(loadResult.toolCount, 48);
 
     // 模拟检测结果：Node.js 已安装、Flutter 可升级，其余未安装。
     final installs = <String, InstallRecord>{};

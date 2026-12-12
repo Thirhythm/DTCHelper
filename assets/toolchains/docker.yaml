@@ -1,0 +1,52 @@
+schema: 1
+id: docker
+order: 74
+name: Docker Desktop
+description: 容器开发环境，包含 Docker Engine 与 docker 命令行
+category: utility
+icon: https://cdn.simpleicons.org/docker
+homepage: https://www.docker.com/products/docker-desktop/
+
+detect:
+  executable: docker.exe
+  versionArgs: ["--version"]
+  versionRegex: 'Docker version (\d+\.\d+\.\d+)'
+  knownPaths:
+    - '%ProgramData%\DockerDesktop\version-bin\docker.exe'
+    - '%ProgramFiles%\Docker\Docker\resources\bin\docker.exe'
+  managedBin: ''
+
+version:
+  fallback: 'latest'
+  sources:
+    - type: constant
+      value: 'latest'
+
+artifacts:
+  system:
+    fileName: 'DockerDesktopInstaller.exe'
+    url: '{{mirror}}/win/main/amd64/Docker%20Desktop%20Installer.exe'
+
+install:
+  system:
+    mode: installer
+    executable: installer
+    args: ['install', '--quiet', '--accept-license']
+
+uninstall:
+  displayName: 'Docker Desktop'
+  args: ['--quiet']
+
+warnings:
+  - Docker Desktop 需要启用 WSL2 或 Hyper-V，并要求 Windows 10 22H2 以上
+  - 安装完成后需注销或重启，当前用户加入 docker-users 组后才能管理 Docker
+
+allowVersionInput: false
+
+mirrors:
+  - id: official
+    name: 'Docker 官方'
+    baseUrl: 'https://desktop.docker.com'
+    note: '安装包约 600MB，暂无稳定国内镜像'
+
+defaultMirror: official
