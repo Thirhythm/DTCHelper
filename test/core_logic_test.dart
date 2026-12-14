@@ -121,7 +121,7 @@ steps:
       isEmpty,
       reason: ToolRegistry.issues.map((issue) => issue.toString()).join('\n'),
     );
-    expect(ToolRegistry.tools.length, 48);
+    expect(ToolRegistry.tools.length, 56);
     expect(ToolRegistry.byId('ruby'), isNotNull);
     expect(ToolRegistry.byId('godot'), isNotNull);
     expect(ToolRegistry.byId('android-studio'), isNotNull);

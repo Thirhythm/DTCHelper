@@ -3,7 +3,7 @@ id: trae-cn
 order: 52
 name: TRAE CN
 description: 字节跳动 AI 编程 IDE，国内版
-category: editor
+category: aiAgent
 homepage: https://www.trae.cn/
 
 detect:

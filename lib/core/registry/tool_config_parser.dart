@@ -62,7 +62,7 @@ class ToolConfigParser {
     final category = _category(categoryText);
     if (category == null) {
       errors.add(
-        'category 不受支持：$categoryText（可选 runtime/buildTool/framework/database/gameEngine/mobile/editor/utility）',
+        'category 不受支持：$categoryText（可选 runtime/buildTool/framework/database/gameEngine/mobile/editor/aiAgent/utility）',
       );
     }
 

@@ -1,0 +1,73 @@
+schema: 1
+id: codex
+order: 63
+name: Codex CLI
+description: OpenAI 官方本地终端编程助手
+category: aiAgent
+icon: https://svgl.app/library/openai.svg
+homepage: https://github.com/openai/codex
+
+requires: node
+
+detect:
+  executable: codex.cmd
+  versionArgs: ["--version"]
+  versionRegex: '(\d+\.\d+\.\d+)'
+  knownPaths:
+    - '%APPDATA%\npm\codex.cmd'
+  managedBin: ''
+
+version:
+  fallback: '0.177.3'
+  list:
+    - type: json
+      urls:
+        - '{{mirror}}/@openai/codex'
+      root: versions
+      filters:
+        - path: version
+          matches: '^\d+\.\d+\.\d+$'
+      output: version
+  sources:
+    - type: json
+      urls:
+        - '{{mirror}}/@openai/codex/latest'
+      output: version
+
+install:
+  user:
+    mode: manager
+    manager: npm
+    args: ['install', '-g', '@openai/codex@{{version}}', '--registry={{mirror}}']
+    path: '%APPDATA%\npm'
+
+uninstall:
+  script: |
+    $npm = Get-Command npm.cmd -ErrorAction SilentlyContinue
+    if (-not $npm) {
+      $candidates = @(
+        (Join-Path $env:APPDATA 'dtcHelper\toolchains\node\current\npm.cmd'),
+        (Join-Path $env:ProgramFiles 'dtcHelper\toolchains\node\current\npm.cmd'),
+        (Join-Path $env:ProgramFiles 'nodejs\npm.cmd'),
+        (Join-Path $env:LOCALAPPDATA 'Programs\nodejs\npm.cmd')
+      )
+      foreach ($candidate in $candidates) {
+        if (Test-Path -LiteralPath $candidate) { $npm = Get-Item -LiteralPath $candidate; break }
+      }
+    }
+    if (-not $npm) { throw '未找到 npm，请先安装 Node.js' }
+    & $npm.Source uninstall -g '@openai/codex'
+
+warnings:
+  - 需要先安装 Node.js（含 npm），通过 npm 全局安装
+  - 安装后首次运行需登录 ChatGPT 账号或配置 API Key
+
+mirrors:
+  - id: npmmirror
+    name: 'npmmirror 淘宝源'
+    baseUrl: 'https://registry.npmmirror.com'
+  - id: official
+    name: 'npm 官方源'
+    baseUrl: 'https://registry.npmjs.org'
+
+defaultMirror: npmmirror

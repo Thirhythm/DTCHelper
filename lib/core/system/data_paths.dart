@@ -32,9 +32,12 @@ class DataPaths {
   static String get tempDir => p.join(localAppData, 'dtcHelper', 'temp');
 
   static Future<void> ensure() async {
-    for (final dir in [root, flowsDir, downloadsDir, logsDir, toolConfigsDir, toolchainsDir, tempDir]) {
-      await Directory(dir).create(recursive: true);
-    }
+    // 先创建公共父目录，再并行创建各子目录，避免启动时串行等待 7 次磁盘操作。
+    await Directory(root).create(recursive: true);
+    await Future.wait([
+      for (final dir in [flowsDir, downloadsDir, logsDir, toolConfigsDir, toolchainsDir, tempDir])
+        Directory(dir).create(recursive: true),
+    ]);
   }
 
   /// 下载缓存目录当前占用的字节数。

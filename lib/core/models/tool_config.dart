@@ -9,6 +9,7 @@ enum ToolCategory {
   gameEngine('游戏引擎'),
   mobile('移动与小程序'),
   editor('编辑器与 IDE'),
+  aiAgent('AI Agent'),
   utility('效率工具');
 
   const ToolCategory(this.label);
