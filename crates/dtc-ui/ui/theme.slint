@@ -1,0 +1,19 @@
+// 主题色板：跟随系统明暗，强调色与语义色对齐 Fluent 版。
+export global Theme {
+    in-out property <bool> dark: false;
+
+    out property <color> background-color: dark ? #171717 : #f7f7f8;
+    out property <color> surface-color: dark ? #232323 : #ffffff;
+    out property <color> surface-muted: dark ? #2b2b2b : #f2f2f3;
+    out property <color> text-color: dark ? #e5e5e5 : #171717;
+    out property <color> muted-color: dark ? #a1a1aa : #52525b;
+    out property <color> border-color: dark ? #353535 : #e2e2e4;
+    out property <color> accent-color: #0f6cbd;
+    out property <color> accent-soft: #0f6cbd1f;
+    out property <color> success-color: #107c10;
+    out property <color> warning-color: #c07b00;
+    out property <color> danger-color: #d13438;
+    out property <color> hover-color: dark ? #333333 : #f0f0f1;
+    out property <color> input-color: dark ? #1c1c1c : #ffffff;
+    out property <length> radius: 8px;
+}

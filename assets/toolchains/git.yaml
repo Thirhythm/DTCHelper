@@ -36,10 +36,19 @@ version:
   sources:
     - type: json
       urls:
-        - 'https://api.github.com/repos/git-for-windows/git/releases/latest'
+        - 'https://api.github.com/repos/git-for-windows/git/releases?per_page=20'
+      root: list
+      filters:
+        - path: draft
+          equals: false
+        - path: prerelease
+          equals: false
+        - path: tag_name
+          matches: '^v\d+\.\d+\.\d+\.windows\.1$'
       output: tag_name
       stripPrefix: v
       stripSuffix: '.windows.1'
+      order: max
 
 artifacts:
   user:

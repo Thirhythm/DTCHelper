@@ -1,0 +1,21 @@
+[package]
+name = "dtc-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+publish.workspace = true
+
+[dependencies]
+winreg = { workspace = true }
+serde_norway = { workspace = true }
+reqwest = { workspace = true }
+tokio = { workspace = true }
+zip = { workspace = true }
+junction = { workspace = true }
+regex = { workspace = true }
+serde_json = { workspace = true }
+windows-sys = { workspace = true }
+
+[[bin]]
+name = "dtc-verify"
+path = "src/bin/verify.rs"

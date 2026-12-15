@@ -14,7 +14,7 @@ detect:
   knownPaths:
     - '%ProgramFiles%\PostgreSQL\*\bin\psql.exe'
     - 'C:\pgsql\bin\psql.exe'
-    - '%ProgramFiles%\dtcHelper\toolchains\postgresql\current\bin\psql.exe'
+    - '%ProgramFiles%\DTCHelper\toolchains\postgresql\current\bin\psql.exe'
   managedBin: bin
 
 version:

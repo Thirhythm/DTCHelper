@@ -17,7 +17,7 @@ detect:
     - '%ProgramFiles%\JetBrains\PyCharm*\bin\pycharm.bat'
     - '%LOCALAPPDATA%\JetBrains\Toolbox\apps\PyCharm-P\ch-*\*\bin\pycharm.bat'
     - '%LOCALAPPDATA%\JetBrains\Toolbox\apps\PyCharm-C\ch-*\*\bin\pycharm.bat'
-    - '%ProgramFiles%\dtcHelper\toolchains\pycharm\current\bin\pycharm.bat'
+    - '%ProgramFiles%\DTCHelper\toolchains\pycharm\current\bin\pycharm.bat'
   managedBin: bin
 
 version:

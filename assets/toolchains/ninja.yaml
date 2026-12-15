@@ -13,7 +13,7 @@ detect:
   knownPaths:
     - '%ProgramFiles%\Ninja\ninja.exe'
     - '%LOCALAPPDATA%\Programs\Ninja\ninja.exe'
-    - '%ProgramFiles%\dtcHelper\toolchains\ninja\current\ninja.exe'
+    - '%ProgramFiles%\DTCHelper\toolchains\ninja\current\ninja.exe'
   managedBin: ''
 
 version:

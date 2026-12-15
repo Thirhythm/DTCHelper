@@ -12,7 +12,7 @@ detect:
   knownPaths:
     - '%ProgramFiles%\HBuilderX\HBuilderX.exe'
     - '%LOCALAPPDATA%\Programs\HBuilderX\HBuilderX.exe'
-    - '%ProgramFiles%\dtcHelper\toolchains\hbuilderx\current\HBuilderX.exe'
+    - '%ProgramFiles%\DTCHelper\toolchains\hbuilderx\current\HBuilderX.exe'
   managedBin: ''
 
 version:

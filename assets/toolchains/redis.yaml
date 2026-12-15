@@ -14,7 +14,7 @@ detect:
   knownPaths:
     - '%ProgramFiles%\Redis\redis-server.exe'
     - 'C:\Redis\redis-server.exe'
-    - '%ProgramFiles%\dtcHelper\toolchains\redis\current\redis-server.exe'
+    - '%ProgramFiles%\DTCHelper\toolchains\redis\current\redis-server.exe'
   managedBin: ''
 
 version:

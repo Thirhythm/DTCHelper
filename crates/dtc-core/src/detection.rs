@@ -1,0 +1,467 @@
+//! 工具链检测：受管目录 → 常见安装目录 → PATH，两阶段返回。
+
+use std::path::Path;
+use std::sync::Arc;
+use std::time::Duration;
+
+use tokio::task::JoinSet;
+
+use crate::models::{InstallScope, ToolDefinition};
+use crate::win::path_utils;
+use crate::win::paths::DataPaths;
+use crate::win::process::{self, ProcessRequest};
+
+/// 单次版本命令的最长等待时间。
+pub const VERSION_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// 并行探测版本的并发上限。
+const PROBE_CONCURRENCY: usize = 6;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolchainState {
+    Missing,
+    Installed,
+    Outdated,
+}
+
+impl ToolchainState {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Missing => "missing",
+            Self::Installed => "installed",
+            Self::Outdated => "outdated",
+        }
+    }
+}
+
+/// 单个工具链的检测结果。
+#[derive(Debug, Clone)]
+pub struct ToolchainInfo {
+    pub tool: ToolDefinition,
+    pub state: ToolchainState,
+    pub version: Option<String>,
+    pub executable_path: Option<String>,
+    pub source: Option<String>,
+    pub message: Option<String>,
+}
+
+impl ToolchainInfo {
+    pub fn is_installed(&self) -> bool {
+        matches!(
+            self.state,
+            ToolchainState::Installed | ToolchainState::Outdated
+        )
+    }
+
+    fn missing(tool: &ToolDefinition, message: &str) -> Self {
+        Self {
+            tool: tool.clone(),
+            state: ToolchainState::Missing,
+            version: None,
+            executable_path: None,
+            source: None,
+            message: Some(message.to_string()),
+        }
+    }
+}
+
+/// 每个工具定位完成后的回调，用于界面增量刷新。
+pub type DetectCallback = Arc<dyn Fn(ToolchainInfo) + Send + Sync>;
+
+pub struct ToolDetector;
+
+impl ToolDetector {
+    /// 分两阶段检测：先只做文件系统定位并立即回调，再并发执行版本命令。
+    pub async fn detect_all(
+        tools: &[ToolDefinition],
+        on_result: Option<DetectCallback>,
+    ) -> Vec<ToolchainInfo> {
+        if tools.is_empty() {
+            return Vec::new();
+        }
+
+        let mut results: Vec<ToolchainInfo> = Vec::with_capacity(tools.len());
+        let mut locations: Vec<Vec<String>> = Vec::with_capacity(tools.len());
+
+        for tool in tools {
+            let candidates = locate(tool);
+            let info = info_from_location(tool, &candidates);
+            if let Some(callback) = &on_result {
+                callback(info.clone());
+            }
+            results.push(info);
+            locations.push(candidates);
+        }
+
+        let pending: Vec<usize> = (0..tools.len())
+            .filter(|index| {
+                let info = &results[*index];
+                info.is_installed() && tools[*index].detect_version && info.version.is_none()
+            })
+            .collect();
+        if pending.is_empty() {
+            return results;
+        }
+
+        let mut set: JoinSet<(usize, Option<ToolchainInfo>, Option<String>)> = JoinSet::new();
+        let mut queue = pending.into_iter();
+        let mut active = 0usize;
+
+        loop {
+            while active < PROBE_CONCURRENCY {
+                let Some(index) = queue.next() else {
+                    break;
+                };
+                let tool = tools[index].clone();
+                let candidates = locations[index].clone();
+                set.spawn(async move {
+                    let (info, error) = probe(&tool, &candidates).await;
+                    (index, info, error)
+                });
+                active += 1;
+            }
+            if active == 0 {
+                break;
+            }
+            let Some(joined) = set.join_next().await else {
+                break;
+            };
+            active -= 1;
+            let Ok((index, info, error)) = joined else {
+                continue;
+            };
+            let resolved = match info {
+                Some(info) => info,
+                None => ToolchainInfo::missing(
+                    &tools[index],
+                    error.as_deref().unwrap_or("未检测到安装"),
+                ),
+            };
+            if let Some(callback) = &on_result {
+                callback(resolved.clone());
+            }
+            results[index] = resolved;
+        }
+
+        results
+    }
+
+    /// 单个工具的完整检测（定位 + 版本探测）。
+    pub async fn detect(tool: &ToolDefinition) -> ToolchainInfo {
+        let candidates = locate(tool);
+        let info = info_from_location(tool, &candidates);
+        if !info.is_installed() || !tool.detect_version || info.version.is_some() {
+            return info;
+        }
+        let (probed, error) = probe(tool, &candidates).await;
+        probed.unwrap_or_else(|| {
+            ToolchainInfo::missing(tool, error.as_deref().unwrap_or("未检测到安装"))
+        })
+    }
+
+    /// 受管安装的版本号（current.txt）。
+    pub fn managed_version(tool_id: &str) -> Option<String> {
+        let content = std::fs::read_to_string(DataPaths::tool_current_file(tool_id)).ok()?;
+        let value = content.trim();
+        if value.is_empty() {
+            None
+        } else {
+            Some(value.to_string())
+        }
+    }
+}
+
+fn locate(tool: &ToolDefinition) -> Vec<String> {
+    let mut candidates: Vec<String> = Vec::new();
+    if let Some(managed) = managed_executable(tool) {
+        candidates.push(managed);
+    }
+    for known in &tool.known_paths {
+        let expanded = path_utils::expand_environment(known);
+        candidates.extend(expand_file_pattern(&expanded));
+    }
+    candidates.extend(path_candidates(tool));
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut result = Vec::new();
+    for candidate in candidates {
+        let normalized = path_utils::normalize(&candidate);
+        let key = normalized.to_lowercase();
+        if !seen.contains(&key) {
+            seen.push(key);
+            result.push(normalized);
+        }
+    }
+    result
+}
+
+fn info_from_location(tool: &ToolDefinition, candidates: &[String]) -> ToolchainInfo {
+    let Some(path) = candidates.first() else {
+        return ToolchainInfo::missing(tool, "未检测到安装");
+    };
+
+    let managed = path
+        .to_lowercase()
+        .starts_with(&DataPaths::toolchains_dir().to_string_lossy().to_lowercase());
+    let version = if managed {
+        ToolDetector::managed_version(&tool.id)
+    } else {
+        None
+    };
+    let outdated = version
+        .as_ref()
+        .map(|value| is_outdated(tool, value))
+        .unwrap_or(false);
+
+    ToolchainInfo {
+        tool: tool.clone(),
+        state: if outdated {
+            ToolchainState::Outdated
+        } else {
+            ToolchainState::Installed
+        },
+        message: if outdated {
+            tool.fallback_version()
+                .map(|version| format!("可升级到 {version}"))
+        } else {
+            None
+        },
+        version,
+        executable_path: Some(path.clone()),
+        source: Some(source_label(path)),
+    }
+}
+
+async fn probe(
+    tool: &ToolDefinition,
+    candidates: &[String],
+) -> (Option<ToolchainInfo>, Option<String>) {
+    let mut first_error: Option<String> = None;
+
+    for candidate in candidates {
+        if !Path::new(candidate).is_file() {
+            continue;
+        }
+        let lower = candidate.to_lowercase();
+        let request = ProcessRequest::new(candidate.clone())
+            .args(tool.version_args.clone())
+            .timeout(VERSION_TIMEOUT);
+        let request = ProcessRequest {
+            run_in_shell: lower.ends_with(".cmd") || lower.ends_with(".bat"),
+            ..request
+        };
+        let output = process::run(request).await;
+        let version = parse_version(tool, &output.combined());
+        let Some(version) = version.filter(|value| !value.is_empty()) else {
+            if first_error.is_none() {
+                first_error = Some("无法读取版本输出".to_string());
+            }
+            continue;
+        };
+
+        let outdated = is_outdated(tool, &version);
+        return (
+            Some(ToolchainInfo {
+                tool: tool.clone(),
+                state: if outdated {
+                    ToolchainState::Outdated
+                } else {
+                    ToolchainState::Installed
+                },
+                message: if outdated {
+                    tool.fallback_version()
+                        .map(|item| format!("可升级到 {item}"))
+                } else {
+                    None
+                },
+                version: Some(version),
+                executable_path: Some(candidate.clone()),
+                source: Some(source_label(candidate)),
+            }),
+            None,
+        );
+    }
+
+    (None, first_error)
+}
+
+fn managed_executable(tool: &ToolDefinition) -> Option<String> {
+    let program_files =
+        std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+    let directories = [
+        DataPaths::tool_current_dir(&tool.id),
+        Path::new(&program_files)
+            .join("DTCHelper")
+            .join("toolchains")
+            .join(&tool.id)
+            .join("current"),
+    ];
+
+    for directory in directories {
+        let executable = if tool.managed_bin_relative.is_empty() {
+            directory.join(&tool.executable)
+        } else {
+            directory
+                .join(&tool.managed_bin_relative)
+                .join(&tool.executable)
+        };
+        let matches = expand_file_pattern(&executable.to_string_lossy());
+        if let Some(first) = matches.into_iter().next() {
+            return Some(first);
+        }
+    }
+    None
+}
+
+fn path_candidates(tool: &ToolDefinition) -> Vec<String> {
+    if tool.executable.contains('*') {
+        return Vec::new();
+    }
+
+    let base = match Path::new(&tool.executable).extension() {
+        Some(_) => Path::new(&tool.executable)
+            .file_stem()
+            .map(|item| item.to_string_lossy().to_string())
+            .unwrap_or_else(|| tool.executable.clone()),
+        None => tool.executable.clone(),
+    };
+
+    let mut names: Vec<String> = Vec::new();
+    for name in [
+        tool.executable.clone(),
+        format!("{base}.exe"),
+        format!("{base}.cmd"),
+        format!("{base}.bat"),
+    ] {
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+
+    let path_value = std::env::var("Path")
+        .or_else(|_| std::env::var("PATH"))
+        .unwrap_or_default();
+    let mut results = Vec::new();
+    for entry in path_utils::split_path(&path_value) {
+        let directory = entry.trim_matches('"').to_string();
+        if directory.to_lowercase().contains("windowsapps") {
+            continue;
+        }
+        for name in &names {
+            let candidate = format!("{directory}\\{name}");
+            if Path::new(&candidate).is_file() {
+                results.push(candidate);
+            }
+        }
+    }
+    results
+}
+
+fn parse_version(tool: &ToolDefinition, output: &str) -> Option<String> {
+    if output.trim().is_empty() {
+        return None;
+    }
+    let pattern = tool
+        .version_regex
+        .clone()
+        .unwrap_or_else(|| r"(\d+\.\d+(?:\.\d+)?)".to_string());
+    let regex = regex::RegexBuilder::new(&pattern)
+        .multi_line(true)
+        .build()
+        .ok()?;
+    let captures = regex.captures(output)?;
+    let value = if captures.len() > 1 {
+        captures.get(1).map(|item| item.as_str())
+    } else {
+        captures.get(0).map(|item| item.as_str())
+    }?;
+    Some(value.trim().to_string())
+}
+
+fn is_outdated(tool: &ToolDefinition, version: &str) -> bool {
+    let Some(recommended) = tool.fallback_version() else {
+        return false;
+    };
+    crate::version::compare_versions(version, recommended) < 0
+}
+
+fn source_label(executable_path: &str) -> String {
+    let lower = executable_path.to_lowercase();
+    if lower.starts_with(&DataPaths::toolchains_dir().to_string_lossy().to_lowercase()) {
+        return format!("受管安装（{}）", InstallScope::User.label());
+    }
+    if lower.contains(r"\program files") || lower.contains(r"\programdata") {
+        return "系统安装".to_string();
+    }
+    if lower.contains(r"\appdata\local") {
+        return "用户安装".to_string();
+    }
+    "PATH 安装".to_string()
+}
+
+/// 展开包含 `*` 的路径模式，返回实际存在的文件。
+pub fn expand_file_pattern(pattern: &str) -> Vec<String> {
+    if !pattern.contains('*') {
+        return if Path::new(pattern).is_file() {
+            vec![pattern.to_string()]
+        } else {
+            Vec::new()
+        };
+    }
+
+    let normalized = pattern.replace('/', "\\");
+    let parts: Vec<&str> = normalized.split('\\').collect();
+    let mut results = Vec::new();
+    walk_pattern(&parts, 0, String::new(), &mut results);
+    results
+}
+
+fn walk_pattern(parts: &[&str], index: usize, current: String, results: &mut Vec<String>) {
+    if index >= parts.len() {
+        if Path::new(&current).is_file() {
+            results.push(current);
+        }
+        return;
+    }
+
+    let part = parts[index];
+    if part.contains('*') {
+        let directory = if index == 0 {
+            part.to_string()
+        } else {
+            current.clone()
+        };
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            return;
+        };
+        let escaped = regex::escape(part).replace(r"\*", ".*");
+        let Ok(regex) = regex::RegexBuilder::new(&format!("^{escaped}$"))
+            .case_insensitive(true)
+            .build()
+        else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if !regex.is_match(&name) {
+                continue;
+            }
+            let next = if index == 0 {
+                entry.path().to_string_lossy().to_string()
+            } else {
+                format!("{current}\\{name}")
+            };
+            walk_pattern(parts, index + 1, next, results);
+        }
+        return;
+    }
+
+    let next = if index == 0 {
+        part.to_string()
+    } else if part.is_empty() {
+        current
+    } else {
+        format!("{current}\\{part}")
+    };
+    walk_pattern(parts, index + 1, next, results);
+}

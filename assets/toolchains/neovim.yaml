@@ -15,7 +15,7 @@ detect:
     - '%ProgramFiles%\Neovim\bin\nvim.exe'
     - '%LOCALAPPDATA%\Programs\Neovim\bin\nvim.exe'
     - '%USERPROFILE%\scoop\apps\neovim\current\bin\nvim.exe'
-    - '%ProgramFiles%\dtcHelper\toolchains\neovim\current\bin\nvim.exe'
+    - '%ProgramFiles%\DTCHelper\toolchains\neovim\current\bin\nvim.exe'
   managedBin: bin
 
 version:

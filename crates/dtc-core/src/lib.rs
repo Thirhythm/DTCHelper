@@ -1,0 +1,19 @@
+//! DTCHelper 领域层。
+//!
+//! 该 crate 不依赖任何 UI 框架，可单独编译为命令行程序用于验证
+//! 检测、下载、安装与流程引擎行为。
+
+pub mod addons;
+pub mod detection;
+pub mod extensions;
+pub mod flow;
+pub mod install;
+pub mod models;
+pub mod registry;
+pub mod settings;
+pub mod shortcut;
+pub mod tasks;
+pub mod uninstall;
+pub mod version;
+pub mod win;
+pub mod yaml;

@@ -14,7 +14,7 @@ detect:
   knownPaths:
     - '%USERPROFILE%\.deno\bin\deno.exe'
     - '%LOCALAPPDATA%\Programs\deno\deno.exe'
-    - '%ProgramFiles%\dtcHelper\toolchains\deno\current\deno.exe'
+    - '%ProgramFiles%\DTCHelper\toolchains\deno\current\deno.exe'
   managedBin: ''
 
 version:

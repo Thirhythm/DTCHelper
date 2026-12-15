@@ -17,7 +17,7 @@ detect:
     - '%ProgramFiles%\JetBrains\IntelliJ IDEA*\bin\idea.bat'
     - '%LOCALAPPDATA%\JetBrains\Toolbox\apps\IDEA-U\ch-*\*\bin\idea.bat'
     - '%LOCALAPPDATA%\JetBrains\Toolbox\apps\IDEA-C\ch-*\*\bin\idea.bat'
-    - '%ProgramFiles%\dtcHelper\toolchains\idea\current\bin\idea.bat'
+    - '%ProgramFiles%\DTCHelper\toolchains\idea\current\bin\idea.bat'
   managedBin: bin
 
 version:

@@ -12,7 +12,7 @@ detect:
   versionArgs: ["--version"]
   versionRegex: 'gcc[^\r\n]*?(\d+\.\d+\.\d+)'
   knownPaths:
-    - '%ProgramFiles%\dtcHelper\toolchains\mingw\current\bin\gcc.exe'
+    - '%ProgramFiles%\DTCHelper\toolchains\mingw\current\bin\gcc.exe'
     - 'C:\mingw64\bin\gcc.exe'
     - 'C:\msys64\ucrt64\bin\gcc.exe'
     - '%ProgramFiles%\mingw-w64\bin\gcc.exe'

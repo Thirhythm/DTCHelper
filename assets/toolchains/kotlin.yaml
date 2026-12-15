@@ -14,7 +14,7 @@ detect:
   knownPaths:
     - '%ProgramFiles%\Kotlin\bin\kotlinc.bat'
     - '%LOCALAPPDATA%\Programs\Kotlin\bin\kotlinc.bat'
-    - '%ProgramFiles%\dtcHelper\toolchains\kotlin\current\bin\kotlinc.bat'
+    - '%ProgramFiles%\DTCHelper\toolchains\kotlin\current\bin\kotlinc.bat'
   managedBin: bin
 
 version:

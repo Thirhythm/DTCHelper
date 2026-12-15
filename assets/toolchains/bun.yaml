@@ -14,7 +14,7 @@ detect:
   knownPaths:
     - '%USERPROFILE%\.bun\bin\bun.exe'
     - '%LOCALAPPDATA%\Programs\bun\bun.exe'
-    - '%ProgramFiles%\dtcHelper\toolchains\bun\current\bun.exe'
+    - '%ProgramFiles%\DTCHelper\toolchains\bun\current\bun.exe'
   managedBin: ''
 
 version:

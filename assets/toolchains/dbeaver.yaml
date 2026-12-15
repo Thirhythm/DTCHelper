@@ -12,7 +12,7 @@ detect:
   knownPaths:
     - '%ProgramFiles%\DBeaver\dbeaver.exe'
     - '%LOCALAPPDATA%\Programs\DBeaver\dbeaver.exe'
-    - '%ProgramFiles%\dtcHelper\toolchains\dbeaver\current\dbeaver.exe'
+    - '%ProgramFiles%\DTCHelper\toolchains\dbeaver\current\dbeaver.exe'
   managedBin: ''
 
 version:

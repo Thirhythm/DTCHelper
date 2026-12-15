@@ -16,9 +16,9 @@ detect:
   versionRegex: 'rustc\s+(\d+\.\d+\.\d+)'
   knownPaths:
     - '%USERPROFILE%\.cargo\bin\rustc.exe'
-    - '%ProgramData%\dtcHelper\rust\cargo\bin\rustc.exe'
+    - '%ProgramData%\DTCHelper\rust\cargo\bin\rustc.exe'
     - '%USERPROFILE%\.rustup\toolchains\*\bin\rustc.exe'
-    - '%ProgramData%\dtcHelper\rust\rustup\toolchains\*\bin\rustc.exe'
+    - '%ProgramData%\DTCHelper\rust\rustup\toolchains\*\bin\rustc.exe'
   managedBin: ''
 
 version:
@@ -67,7 +67,7 @@ install:
     env:
       RUSTUP_DIST_SERVER: '{{mirror}}'
       RUSTUP_UPDATE_ROOT: '{{mirror}}/rustup'
-    baseDir: '%ProgramData%\dtcHelper\rust'
+    baseDir: '%ProgramData%\DTCHelper\rust'
 
 packageSources:
   - id: follow-mirror
@@ -111,7 +111,7 @@ addons:
       }
       $cargoHome = $env:CARGO_HOME
       if (-not $cargoHome -or -not (Test-Path -LiteralPath $cargoHome)) {
-        $systemCargo = Join-Path $env:ProgramData 'dtcHelper\rust\cargo'
+        $systemCargo = Join-Path $env:ProgramData 'DTCHelper\rust\cargo'
         if (Test-Path -LiteralPath $systemCargo) {
           $cargoHome = $systemCargo
         } else {
@@ -130,7 +130,7 @@ addons:
       }
       $block = @"
 
-      # Added by dtcHelper
+      # Added by DTCHelper
       [source.crates-io]
       replace-with = "dtc-mirror"
 
@@ -146,7 +146,7 @@ addons:
     script: |
       $ErrorActionPreference = 'Stop'
       $userRustup = Join-Path $env:USERPROFILE '.cargo\bin\rustup.exe'
-      $systemBase = Join-Path $env:ProgramData 'dtcHelper\rust'
+      $systemBase = Join-Path $env:ProgramData 'DTCHelper\rust'
       $systemRustup = Join-Path $systemBase 'cargo\bin\rustup.exe'
       $rustup = $null
       if (Test-Path -LiteralPath $userRustup) {

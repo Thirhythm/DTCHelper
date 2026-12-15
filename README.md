@@ -2,12 +2,14 @@
 
 Windows 桌面端的开发者工具链助手：检测本机环境，安装与升级语言 SDK、开发环境、编辑器和命令行工具，并通过 YAML 配置扩展新工具与自定义流程。
 
-基于 Flutter + Fluent UI 构建，安装、下载、命令执行统一在后台任务队列中完成，不阻塞界面。
+基于 Rust + Slint 构建（软件渲染，单文件可执行），安装、下载、命令执行统一在后台任务队列中完成，不阻塞界面。
+
+> 原 Flutter 实现已弃用，冻结在 Git tag `flutter-legacy-final`，代码已从工作区移除。当前仓库只维护 Rust 版本。
 
 ## 功能
 
-- **工具链检测**：扫描受管安装目录、常见安装路径与 PATH，读取版本并区分「已安装 / 可升级 / 未安装」。
-- **安装与升级**：支持用户级（免管理员）与系统级（UAC 提权）两种范围，可指定历史版本；同一工具只保留一个版本。安装对话框按「安装配置 → 镜像配置 → 扩展选项」分步引导，无对应内容的步骤自动跳过。
+- **工具链检测**：扫描受管安装目录、常见安装路径与 PATH，读取版本并区分「已安装 / 可升级 / 未安装」；先展示定位结果，版本探测在后台补齐。
+- **安装与升级**：支持用户级（免管理员）与系统级（UAC 提权）两种范围，可指定历史版本；同一工具只保留一个版本。安装向导按「安装配置 → 镜像配置 → 扩展选项」分步引导，无对应内容的步骤自动跳过。
 - **后台任务**：下载（含进度显示与系统代理识别）、解压、执行命令均在任务队列中运行，可实时查看日志，支持取消。
 - **多下载源与软件源**：每个工具内置 npmmirror、清华 TUNA、阿里云、goproxy.cn 等下载镜像，安装时可切换或填写自定义镜像；包管理器软件源（如 npm registry、pip index、GOPROXY）可单独选择或选择不配置。
 - **YAML 工具配置**：内置 56 个工具链配置，支持在用户目录放置自定义 YAML 覆盖或新增工具，加载时做结构校验。
@@ -25,105 +27,124 @@ Windows 桌面端的开发者工具链助手：检测本机环境，安装与升
 | 开发框架 | Flutter、Electron、React Native、Tauri、Spring Boot CLI |
 | 数据库与中间件 | MariaDB、PostgreSQL、Redis、DBeaver |
 | 游戏引擎 | Godot、Unity Hub、Cocos Creator |
-| 移动与小程序 | 微信开发者工具、HBuilderX |
+| 移动与小程序 | Android Studio、微信开发者工具、HBuilderX |
 | 编辑器与 IDE | Visual Studio Code、Sublime Text、IntelliJ IDEA、PyCharm、Zed、Neovim、Eclipse、Dev-C++、Visual Studio 2026、Visual Studio 2022 |
 | AI Agent | TRAE CN、Claude Code、Codex CLI、Gemini CLI、GitHub Copilot CLI、OpenCode、Qwen Code、iFlow CLI、CodeBuddy Code |
-| 效率工具 | Git、7-Zip、PowerShell 7、Terraform |
+| 效率工具 | Git、7-Zip、PowerShell 7、Terraform、Docker Desktop |
 
 安装方式按工具配置为以下三类：
 
 | 模式 | 说明 |
 | --- | --- |
-| `portable` | 解压官方压缩包到受管目录，通过 `current` 目录联接与 PATH 暴露命令 |
-| `installer` | 运行官方安装包静默安装（MSI 使用 `msiexec /qn`） |
+| `portable` | 解压官方压缩包到受管目录，通过 `current` 目录联接与 PATH 暴露命令（用户级不带管理员，系统级解压到 Program Files 并写入机器 PATH） |
+| `installer` | 运行官方安装包静默安装（MSI 使用 `msiexec /qn`，可选 UAC 提权） |
 | `manager` | 交由工具自身管理器处理（当前支持 rustup、npm） |
 
 ## 界面
 
 - **首页**：只展示本应用安装过的工具链，显示状态、版本、路径，支持升级、重装、打开目录、卸载。
-- **工具链安装**：展示全部内置与自定义工具，页面下方可展开「自定义流程」区域，导入、运行、删除流程。
+- **工具链安装**：展示全部内置与自定义工具，按分类折叠分组，页面下方可展开「自定义流程」区域，导入、运行、删除流程。
 - **设置**：默认安装范围、默认软件源配置、工具链配置重载、下载缓存清理、本地目录入口。
 - **底部任务栏**：显示任务队列与实时日志。
+
+工具卡片按窗口宽度自适应 1–4 列。
 
 ## 环境要求
 
 - Windows 10 / 11（x64）
-- Flutter SDK，Dart `3.14.0`
-- Visual Studio 2022（含「使用 C++ 的桌面开发」工作负载，用于构建 Windows 应用）
+- Rust 1.85 及以上（MSVC 工具链）
+- Visual Studio 2022 生成工具（MSVC 链接器）
 
-当前仅支持 Windows 平台。
-
-## 快速开始
+## 构建
 
 ```powershell
-# 安装依赖
-flutter pub get
-
 # 调试运行
-flutter run -d windows
+cargo run -p dtc-app
 
 # 发布构建
-flutter build windows --release
+cargo build --release -p dtc-app
 ```
 
-发布产物：`build\windows\x64\runner\Release\dtchelper.exe`。
+发布产物：`target\release\dtc-app.exe`。
+
+打包分发（编译 → 收集可执行文件与工具链配置 → 压缩到用户 Downloads）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\export.ps1
+```
+
+输出 `DTCHelper-<版本号>-win64.zip`，包内为 `DTCHelper.exe` 与 `assets\toolchains\*.yaml`。
 
 ## 测试与校验
 
 ```powershell
-# 单元测试与冒烟测试（串行执行，避免并发占用）
-flutter test --concurrency=1
+# 单元测试与集成测试
+cargo test --workspace --tests
 
-# 离线校验全部工具链 YAML：解析、版本列表、主程序 / 附加组件 / 链接可达性
-dart run tool/verify_configs.dart
+# 静态检查
+cargo check --workspace --all-targets
+
+# 运行时自检工具
+cargo run -p dtc-core --bin dtc-verify -- all
+cargo run -p dtc-core --bin dtc-verify -- detect node   # 检测指定工具
+cargo run -p dtc-core --bin dtc-verify -- versions node # 解析最新版与历史版本
+cargo run -p dtc-core --bin dtc-verify -- matrix        # 全量工具矩阵回归
 ```
+
+`dtc-verify` 其余命令：`paths`、`archive`、`archive-roundtrip`、`junction`、`process`、`env`、`env-write-test`、`download`、`settings`、`plan`、`task`、`flows`、`flow`。
 
 测试文件：
 
-- `test/core_logic_test.dart`：版本比较、配置解析、模板渲染等核心逻辑。
-- `test/detection_smoke_test.dart`：工具检测冒烟测试。
-- `test/flow_engine_test.dart`：流程解析、校验与执行。
-- `test/ui_smoke_test.dart`：主要页面构建冒烟测试。
+- `crates/dtc-core/tests/toolchain_assets.rs`：56 个内置 YAML 的解析、排序与兼容写法。
+- `crates/dtc-core/tests/tool_matrix.rs`：依赖引用、编辑器联动与扩展筛选。
+- `crates/dtc-core/tests/flow_layer.rs`：流程解析、校验与执行，扩展 `locale` 写入。
+- `crates/dtc-core/tests/system_layer.rs`：路径规范化、压缩包处理、目录联接、软件源环境变量。
 
 ## 数据目录
 
 | 路径 | 用途 |
 | --- | --- |
-| `%APPDATA%\dtcHelper\settings.json` | 设置、安装记录（`installs`） |
-| `%APPDATA%\dtcHelper\flows\` | 自定义流程 YAML |
-| `%APPDATA%\dtcHelper\toolchains\` | 用户自定义 / 覆盖的工具链 YAML |
-| `%APPDATA%\dtcHelper\downloads\` | 下载缓存 |
-| `%APPDATA%\dtcHelper\logs\` | 日志 |
-| `%LOCALAPPDATA%\dtcHelper\toolchains\<toolId>\<version>` | 用户级受管安装的版本目录 |
-| `%LOCALAPPDATA%\dtcHelper\toolchains\<toolId>\current` | 指向当前版本的目录联接，`current.txt` 记录版本号 |
-| `%LOCALAPPDATA%\dtcHelper\temp\` | 临时文件 |
+| `%APPDATA%\DTCHelper\settings.json` | 设置、安装记录（`installs`） |
+| `%APPDATA%\DTCHelper\flows\` | 自定义流程 YAML |
+| `%APPDATA%\DTCHelper\toolchains\` | 用户自定义 / 覆盖的工具链 YAML |
+| `%APPDATA%\DTCHelper\downloads\` | 下载缓存 |
+| `%APPDATA%\DTCHelper\logs\` | 日志 |
+| `%APPDATA%\DTCHelper\icons\` | 工具图标缓存 |
+| `%LOCALAPPDATA%\DTCHelper\toolchains\<toolId>\<version>` | 用户级受管安装的版本目录 |
+| `%LOCALAPPDATA%\DTCHelper\toolchains\<toolId>\current` | 指向当前版本的目录联接，`current.txt` 记录版本号 |
+| `%LOCALAPPDATA%\DTCHelper\temp\` | 临时文件 |
 
 ## 项目结构
 
 ```
-lib/
-├── main.dart                     # 启动入口：加载配置、数据目录、首次检测
-├── app.dart                      # 应用根组件
-├── core/
-│   ├── models/                   # 工具定义、配置模型、镜像、检测结果
-│   ├── registry/                 # 工具链注册表与 YAML 解析（内置 + 用户覆盖）
-│   ├── detection/                # 工具定位与版本探测
-│   ├── installer/                # 安装编排、版本解析、卸载、快捷方式、扩展、附加组件
-│   ├── tasks/                    # 后台任务模型与上下文
-│   ├── flow/                     # 自定义流程解析、校验与执行引擎
-│   └── system/                   # 下载、解压、环境变量、PATH、提权、进程等系统能力
-├── providers/                    # Riverpod 状态：工具链、任务队列、设置、流程
-└── ui/
-    ├── pages/                    # 首页、工具链安装、设置
-    └── widgets/                  # 工具卡片、安装对话框、任务中心、流程区域
-assets/toolchains/                # 内置工具链 YAML
-tool/verify_configs.dart          # 配置离线校验脚本
-test/                             # 单元测试与冒烟测试
+Cargo.toml                      # workspace 与依赖版本
+crates/
+├── dtc-core/                   # 核心能力
+│   ├── src/
+│   │   ├── models.rs           # 工具定义、类别、安装范围与方式
+│   │   ├── registry/           # 工具链注册表与 YAML 解析（内置 + 用户覆盖）
+│   │   ├── detection.rs        # 工具定位与版本探测（两阶段）
+│   │   ├── install.rs          # 安装编排、版本解析
+│   │   ├── uninstall.rs        # 卸载
+│   │   ├── flow.rs             # 自定义流程解析、校验与执行
+│   │   ├── extensions.rs       # 扩展安装与 locale 写入
+│   │   ├── addons.rs           # 附加组件下载与解压
+│   │   ├── shortcut.rs         # 开始菜单 / 桌面快捷方式
+│   │   ├── settings.rs         # settings.json 读写
+│   │   ├── tasks.rs            # 后台任务队列、日志与进度
+│   │   ├── win/                # 下载、解压、环境变量、PATH、提权、进程、目录联接、主题
+│   │   └── bin/verify.rs       # dtc-verify 自检工具
+│   └── tests/                  # 集成测试
+├── dtc-ui/                     # Slint 界面（ui/app.slint、ui/theme.slint）
+└── dtc-app/                    # 应用入口、状态管理与视图绑定
+assets/toolchains/              # 内置工具链 YAML（唯一来源，打包时复制到 exe 旁）
+export.ps1                      # 打包脚本
+docs/                           # 设计与重构记录
 ```
 
 ## 工具链 YAML 配置
 
-内置配置位于 `assets/toolchains/`。要新增或覆盖工具，把同结构 YAML 放入 `%APPDATA%\dtcHelper\toolchains\`，然后在「设置 → 工具链配置 → 重新加载配置」生效。同 `id` 的用户配置会覆盖内置配置。
+内置配置位于 `assets/toolchains/`。要新增或覆盖工具，把同结构 YAML 放入 `%APPDATA%\DTCHelper\toolchains\`，然后在「设置 → 工具链配置 → 重新加载配置」生效。同 `id` 的用户配置会覆盖内置配置。
 
 一个最小示例（节选）：
 
@@ -143,7 +164,6 @@ detect:
   versionRegex: 'v?(\d+\.\d+\.\d+)'
   knownPaths:
     - '%ProgramFiles%\nodejs\node.exe'
-  managedBin: ''
 
 version:
   fallback: '26.13.1'
@@ -216,13 +236,13 @@ defaultMirror: npmmirror
 - **扩展**（`extensions`）：声明 id、展示名、是否默认勾选、适用的语言工具链 `languages` 以及生效后写入的 `locale` / `localeFile`。
 - **附加组件**（`addons`）：声明名称、下载地址、目标目录，可在安装时勾选一并安装（如 Godot 导出模板）。
 - **镜像**：`mirrors` 可写成列表或 `id: {...}` 映射；仅配置单一官方源时不显示下载源选择。
-- **软件源**（`packageSources`）：每个软件源声明 `name`、是否默认（`default`）与 `env` 环境变量映射，安装时在「镜像配置」步骤选择其一或「不配置」；未声明时兼容旧的 `mirrorEnv` 写法。
+- **软件源**（`packageSources`）：每个软件源声明 `name`、是否默认（`default`）与 `env` 环境变量映射，安装时在「镜像配置」步骤选择其一或「不配置」。
 - **卸载**：`uninstall` 支持 `displayName`（注册表匹配）、`args`、`script`（自定义 PowerShell）与 `envKeys`。
 - 支持标量代替单元素列表（如 `versionArgs: "--version"`、`urls:` 单条地址）。
 
 ## 自定义流程 YAML
 
-流程文件放在 `%APPDATA%\dtcHelper\flows\`，或在「工具链安装 → 自定义流程」中导入。文件必须包含 `schema: 1`，加载时校验结构、步骤类型、必填字段与变量引用。
+流程文件放在 `%APPDATA%\DTCHelper\flows\`，或在「工具链安装 → 自定义流程」中导入。文件必须包含 `schema: 1`，加载时校验结构、步骤类型、必填字段与变量引用。
 
 ```yaml
 schema: 1

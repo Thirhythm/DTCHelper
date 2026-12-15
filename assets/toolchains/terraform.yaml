@@ -14,7 +14,7 @@ detect:
   knownPaths:
     - '%ProgramFiles%\Terraform\terraform.exe'
     - '%LOCALAPPDATA%\Programs\Terraform\terraform.exe'
-    - '%ProgramFiles%\dtcHelper\toolchains\terraform\current\terraform.exe'
+    - '%ProgramFiles%\DTCHelper\toolchains\terraform\current\terraform.exe'
   managedBin: ''
 
 version:

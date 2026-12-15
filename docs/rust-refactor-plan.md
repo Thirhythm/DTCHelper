@@ -1,5 +1,7 @@
 # dtcHelper Rust 重构计划
 
+> 2026-12-15：Rust 版已接管维护与发布，Flutter 版冻结在 tag `flutter-legacy-final` 并从工作区移除。本文保留重构期间的原始记录，文中 `native/` 路径对应当时的工程位置，现已上移到仓库根目录（`crates/`、`Cargo.toml`、`export.ps1`）。
+
 ## 1. 背景与目标
 
 现有实现为 Flutter Windows 桌面应用（`lib/` 约 8,789 行 Dart，56 个工具 YAML），发布目录 29.71 MB，冷启动到窗口出现约 1.6 s，其中 `flutter_windows.dll` 占 20.34 MB、`data/app.so` 占 7.19 MB。体积与启动时间由 Flutter engine 决定，本地 IO 优化收益在噪声内。
@@ -8,7 +10,7 @@
 
 | 指标 | 现状 | 目标 |
 | --- | --- | --- |
-| 安装目录体积 | 29.71 MB | < 8 MB |
+| 安装目录体积 | 29.71 MB | 不作约束，仅记录实测值（原定 ≤ 10 MB，已取消） |
 | 冷启动到窗口出现 | ~1.6 s | < 400 ms |
 | 常驻内存 | Flutter engine 主导 | < 60 MB |
 | 功能 | 56 工具全量 | 全量对齐，不裁剪 |
@@ -93,7 +95,7 @@ dtchelper/
 | **M3 编排** | 检测、版本、安装、卸载、任务队列 | 与 Flutter 版同机检测结果逐条 diff 一致；`settings.json` 互读 |
 | **M4 UI** | 首页、安装页、任务中心、设置、安装对话框、卸载确认 | 现有 `ui_smoke_test` 断言逐条复现（工具数 56、分组、状态文案） |
 | **M5 流程与附加** | 流程引擎、扩展/locale、附加组件、快捷方式、镜像 env | 内置流程样例全部跑通，非法 YAML 报中文错误 |
-| **M6 收尾** | 56 工具矩阵回归、体积/启动报告、打包、切换发布 | 目录 < 8 MB、冷启 < 400 ms、Flutter 版可随时回退 |
+| **M6 收尾** | 56 工具矩阵回归、体积/启动报告、打包、切换发布 | 冷启 < 400 ms、Flutter 版可随时回退（体积只记录，不设上限） |
 
 ## 7. 单一来源与兼容约束
 
@@ -110,7 +112,7 @@ dtchelper/
 | Slint 富文本/表格能力弱 | 日志用 `ListView` 单行自绘 + 级别着色；不做复杂表格 |
 | 双份代码期 YAML 漂移 | 单一来源 + 构建期复制，禁止副本 |
 | 提权重入被安全软件拦截 | 保留现有 PowerShell 提权脚本作为兜底，失败自动回退 |
-| 二进制因 reqwest/tokio 变大 | `opt-level="z"` + LTO + strip + `panic=abort`，预计仍在 8 MB 内 |
+| 二进制因 reqwest/tokio 变大 | `opt-level="z"` + LTO + strip + `panic=abort` 控制增长；不设体积上限 |
 | 重构期无法交付 | Flutter 版本保持可发布，Rust 版本达到 M4 才接管发布 |
 
 ## 9. 验证策略
@@ -270,6 +272,153 @@ dtchelper/
 - 自定义流程页（YAML 流程引擎）。
 
 待人工确认：界面视觉（明暗主题、卡片密度）、安装对话框与卸载确认的交互、任务中心日志可读性。
+
+界面返工记录（首轮实机截图发现）：
+
+- 页头行（标题 + 重新检测）被 `HorizontalLayout` 的默认拉伸撑成整列高度，按钮变成竖条；改为固定 `height: 32px` + `vertical-stretch: 0`。
+- 底部任务栏的 1px 分隔线在无布局父级中默认垂直居中，横穿文字；改为绝对定位（`x/y/width/height`）并置于栏顶。
+- 设置页四个分组会平分剩余高度；改为 `vertical-stretch: 0` 并使用 `ScrollView`。
+- 空状态「去安装」按钮被横向拉满；改为居中布局内的定宽按钮。
+- 窗口固定 680 高在低分辨率屏幕上会把底部栏挤出屏幕；改为按主屏尺寸收缩（上限 1000×680，用 `Window` 的 `window-width` / `window-height` 属性绑定）。
+
+**M5 完成**（流程引擎与附加能力）：
+
+| 文件 | 内容 |
+| --- | --- |
+| `crates/dtc-core/src/flow.rs` | 流程解析（7 类步骤、`schema: 1` 校验）、中文错误文案逐条对齐、内置 3 个样例、流程目录加载/导入/删除、步骤执行（download / extract / run / path / env / mkdir / copy / delete） |
+| `crates/dtc-core/src/extensions.rs` | 扩展安装（`extensionArgs` 模板、`.cmd/.bat` 走 shell）、`localeFile` 语言写入（保留注释行、替换或追加） |
+| `crates/dtc-core/src/addons.rs` | 附加组件下载→解压→按 `stripRoot` 复制到模板目标目录；脚本型组件用 PowerShell 流式日志 |
+| `crates/dtc-core/src/shortcut.rs` | 开始菜单/桌面快捷方式创建与删除，安装与卸载共用同一套脚本 |
+| `crates/dtc-core/src/install.rs` | `InstallRequest` 新增 `packageSource` / `extensions` / `addons` / `createDesktopShortcut`；安装后依次附加组件 → 扩展 → 软件源环境变量 → 快捷方式 |
+| `crates/dtc-core/src/uninstall.rs` | 卸载时清理开始菜单与桌面快捷方式 |
+| `crates/dtc-ui/ui/app.slint` | 侧边栏「自定义流程」页；安装对话框改为可滚动表单，新增软件源、附加内容、扩展、桌面快捷方式选项；对话框按窗口高度收缩 |
+| `crates/dtc-app/src/state.rs` | 流程列表/详情/运行/导入（`rfd` 文件选择）/删除确认；安装对话框勾选状态回写与软件源默认值 |
+| `crates/dtc-core/src/bin/verify.rs` | 新增 `flows`（校验内置样例与用户流程）、`flow <文件>`（执行流程） |
+| `crates/dtc-core/tests/flow_layer.rs` | 5 项：内置样例、中文校验文案、locale 写入、目录加载/导入/删除、临时目录流程执行 |
+
+验证结果：
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo test -p dtc-core --tests` | 26 项通过（5 单元 + 5 流程 + 6 系统层 + 10 配置解析） |
+| 内置流程样例 | 3/3 校验通过（npm 镜像、VS Code 中文语言包、Node 便携安装） |
+| 临时目录流程执行 | mkdir / copy / delete 全部按预期落盘，任务日志完整 |
+| 非法 YAML | 13 类错误均返回对应中文文案（schema、类型、必填字段、变量、action、scope、args、timeout、url） |
+| locale 写入 | 新建 `argv.json`、替换已有 `"locale"`、跳过注释行均通过 |
+| `cargo check --workspace --all-targets` | 无警告 |
+| release 构建 | 成功；启动到窗口 16 ms；可执行文件 10.73 MB（`rfd` 增加约 0.8 MB，M6 统一优化） |
+| 界面截图 | 首页、工具链安装、自定义流程页渲染正常：流程列表显示 3 个内置样例、步数与「内置示例」标记，详情展示步骤名称与摘要 |
+
+范围说明：
+
+- 编辑器联动安装（安装主工具时顺带安装所选编辑器及其语言包）与 `requires` 依赖批量安装未纳入 M5，留待 M6 工具矩阵回归时统一处理；当前安装编辑器时对话框只展示语言包扩展。
+- 按第 10 节验证约定，自动验证未执行内置样例的真实副作用（写入 `NPM_CONFIG_REGISTRY`、安装 VS Code 扩展），仅校验结构并在临时目录执行等价流程。
+- 安装对话框的附加组件/扩展/软件源/桌面快捷方式交互，以及真实安装落盘、快捷方式与 UAC 流程仍需真机手测。
+
+下一步 M6：56 工具矩阵回归、体积与启动优化（目标 < 8 MB、冷启 < 400 ms）、打包与发布切换。
+
+**M6 完成**（工具矩阵、体积与发布）：
+
+| 文件 | 内容 |
+| --- | --- |
+| `dtc-core/src/bin/verify.rs` | 新增 `matrix [工具 id] [--probe]`：结构引用校验（requires、扩展 languages、localeFile、安装包来源）、只读检测、并发 4 的在线版本解析、安装包地址 HEAD 可达性；GitHub 403 限流与网络不可达单列为环境因素，不计入失败 |
+| `dtc-core/tests/tool_matrix.rs` | 5 项离线契约：requires 引用、扩展 languages 引用与 localeFile、编辑器只提供语言包、常见语言的编辑器候选、每个范围都有安装包来源 |
+| `dtc-core/src/models.rs` | `ToolExtension::is_language_pack`、`install_extensions`、`editor_extensions_for`、`default_extension_ids` |
+| `dtc-core/src/install.rs` | `InstallRequest` 新增 `editor` / `editor_extensions`，主工具安装完成后在该编辑器中装入语言扩展 |
+| `dtc-core/src/win/download.rs` | 新增 `probe`（HEAD 返回状态码），`exists` 改为复用 |
+| `dtc-app/src/state.rs` | 安装确认按「依赖 → 编辑器 → 主工具」生成步骤并顺序入队；对话框新增依赖、编辑器、编辑器扩展三块状态与回调 |
+| `dtc-ui/ui/app.slint` | 安装对话框新增依赖勾选、编辑器下拉、编辑器扩展勾选 |
+| `assets/toolchains/git.yaml` | 最新版改为按 `^v\d+\.\d+\.\d+\.windows\.1$` 过滤并取最大，修复 GitHub 发布 `.windows.2` 重生版时镜像地址 404 |
+| `native/export.ps1` | 打包脚本：release 构建、收集 exe 与 56 个 YAML、输出 zip |
+| `native/Cargo.toml` | 依赖特性裁剪：zip 仅 `deflate`、reqwest 关闭默认特性只留 `stream` + `native-tls`、regex 精简为 `std` + `perf` + `unicode-perl`（去掉 unicode 全量表，保留 `\d` 等 Perl 类） |
+
+回归结果：
+
+| 项 | 结果 |
+| --- | --- |
+| `dtc-verify matrix --probe`（首轮） | 56 个工具、0 处结构问题；48 个模板地址 + 7 个版本目录地址；36 个编辑器联动组合；56/56 版本解析成功；54 个安装包地址全部可达 |
+| `dtc-verify matrix --probe`（末轮，GitHub 接口限流） | 结构 0 问题、检测 10/56（3.6 s）；55 成功（16 内置回退）+ 1 受限（dev-cpp，HTTP 403）；51 个地址 0 错误、3 个受 gh-proxy 网络波动影响 |
+| `cargo test -p dtc-core --tests` | 31 项通过（原 26 + 新增 5） |
+| `cargo check --workspace --all-targets` | 无警告 |
+| release 体积 | 9.59 MB（10,732,032 → 10,052,096 字节，缩减 0.65 MB） |
+| 冷启动到窗口可见 | 两轮：78/44/39/39 与 81/49/48 ms，中位 44–49 ms；进程内首帧 7–9 ms |
+| 打包 | `dtcHelper-0.1.0-rust-win64.zip` 5.24 MB，解包 57 个文件 9.69 MB；包内程序可正常启动 |
+
+矩阵回归发现的问题与修复：
+
+- `git` 的最新版来源取 `/releases/latest`，遇到 `.windows.2` 重生版时得到 `2.56.1.windows.2`，地址模板再拼 `.windows.1` 变成重复后缀，npmmirror 实际只同步 `.windows.1`，两个范围均 404。改为复用版本列表接口、过滤 `.windows.1` 后取最大值，版本与地址恢复一致。
+- 首轮探测中 docker 出现连接重置、复测通过，属网络波动；末轮 gh-proxy 的 ruby / godot / zed 三个地址不可达，同样归为网络因素，地址全部返回 200 的记录见首轮。
+- 裁剪 `regex` 的 unicode 特性会让 `\d` 无法编译，`number_parts` 静默返回空、版本比较失效（单测 `compares_versions_with_build_segment` 暴露）。最终保留 `std` + `perf` + `unicode-perl`。
+
+
+体积偏差说明：
+
+- Slint 下限约 7.36 MB（M0 同特性实测）：`i-slint-backend-winit` 强制启用 `i-slint-core` 的 `svg` 与 `image-decoders`，生成的界面代码会引用内嵌 SVG 图标，尝试去掉这两个特性后编译失败，因此无法通过特性开关移除 resvg/usvg 与图片解码。
+- 实测无效项：删除 `rfd` 仅省 7 KB（Windows 端本就用 windows-sys）；`/OPT:ICF`、`/OPT:REF` 无变化。
+- 剩余可压缩项是 HTTP 栈（reqwest/hyper/native-tls，估 1.2–1.5 MB）与 `regex`（约 0.3–0.4 MB）。经确认本阶段不重写下载层；体积上限已取消，后续只记录实测值，不再作为验收条件。
+
+发布说明：
+
+- 按确认结果只产出 Rust 包，未打 Flutter tag、未改 README，`lib/` 保持不变，Flutter 版仍可构建回退。
+- `native/export.ps1` 输出到 `%USERPROFILE%\Downloads`，包内为 `dtcHelper.exe` + `assets\toolchains\*.yaml`。
+
+M6 待人工确认：依赖批量安装与编辑器联动安装的真实落盘（依赖先装、编辑器先装、语言包写入编辑器配置）尚未在真机执行；新增对话框交互（依赖勾选、编辑器下拉、编辑器扩展勾选）需实机检查。
+
+## 14. UI 结构对齐（2026-12-15）
+
+按"完全对齐 Flutter 版 UI（含品牌图标）"实施，目标是让 Slint 版的页面构成、信息层级与交互路径与 `lib/ui` 一致，而不是仅视觉近似。
+
+结构对齐清单：
+
+| 区域 | 对齐内容 |
+| --- | --- |
+| 侧边栏 | 仅「首页 / 工具链安装」，设置固定在底部；移除独立「自定义流程」页 |
+| 首页 | 标题 + 重新检测；空状态（图标、文案、去安装）；仅展示 `settings.json` 记录过的工具 |
+| 安装页 | 标题 + 重新检测、配置问题提示条、分类工具卡片；底部内嵌「自定义流程」折叠区（列表 + 详情 + 运行/导入/删除），折叠状态跨刷新保留 |
+| 分类 | 标题行可点击折叠，首页与安装页各自记忆折叠状态 |
+| 卡片 | 40×40 图标位（品牌 SVG，失败回退包裹图标）、名称、状态胶囊、版本与来源、可执行路径；底部主操作（安装/升级/重新安装）+ 目录/卸载图标按钮，运行中显示进度与取消 |
+| 底部任务栏 | 46 px；运行中环形指示、队列点、空闲勾选；标题与消息、150 px 进度、任务计数、任务中心入口 |
+| 任务中心 | 左侧「任务列表」+ 清理已完成图标，右侧标题/取消、消息、日志（倒序）；底部关闭 |
+| 设置 | 四个分组；默认范围改为单选样式；缓存与本地目录行与 Flutter 版一致 |
+| 安装对话框 | 三步向导（安装配置 / 镜像配置 / 扩展选项）+ 步骤指示器 + 上一步/下一步/开始安装 |
+
+安装向导细节：
+
+- 第一步：安装方式（多范围时单选，展示便携式/安装器/包管理器，同模式多范围追加范围名）、版本下拉（在线列表 + 手动刷新 + 加载态 + 数量/错误提示）、桌面快捷方式。
+- 第二步：下载源（含「自定义镜像」与 URL 输入校验）、包管理器软件源（「不配置」+ 列表）。
+- 第三步：依赖（勾选、版本下拉、错误提示、扩展勾选）、可选组件、编辑器（未安装提示、扩展勾选）、主工具扩展/语言包。
+- 版本改为在线列表：打开对话框、切换下载源时异步调用 `VersionResolver::list_versions`；用代次 + 请求序号丢弃过期结果。选定版本同时透传 `download_url`，修复此前仅模板地址生效的问题。
+
+品牌图标：
+
+- `dtc-core::win::download` 新增 `get_bytes`；图标缓存在 `%APPDATA%\dtcHelper\icons\<toolId>.svg`。
+- 启动与重新加载配置时，先读磁盘缓存，再按 4 并发拉取缺失图标；界面线程按工具 id 惰性解码 `slint::Image::load_from_svg_data`，失败回退内置包裹图标。
+
+修改文件：
+
+| 文件 | 内容 |
+| --- | --- |
+| `crates/dtc-ui/ui/app.slint` | 按 Flutter 结构重写页面、卡片、任务栏、任务中心；安装对话框改为向导；新增图标/按钮/单选/步骤指示组件 |
+| `crates/dtc-ui/ui/theme.slint` | 新增强调浅色、悬停、输入背景等 token |
+| `crates/dtc-app/src/state.rs` | 分类折叠、流程区并入列表、向导状态机、版本/依赖列表加载、图标下载与解码、任务栏计数 |
+| `crates/dtc-core/src/win/download.rs` | 新增 `get_bytes` |
+| `crates/dtc-core/src/win/paths.rs` | 新增 `icons_dir` 并纳入 `ensure` |
+
+验证结果：
+
+| 项 | 结果 |
+| --- | --- |
+| `cargo check --workspace --all-targets` | 通过，无警告 |
+| Slint 编译 | 通过，无 binding loop 警告 |
+| `cargo test -p dtc-core --tests` | 31 项全部通过（5 单元 + 5 流程 + 6 系统层 + 5 工具矩阵 + 10 配置解析） |
+| release 构建 | 成功；`dtc-app.exe` 10,438,656 字节（9.96 MiB），仅记录，不设体积上限 |
+
+待人工确认：
+
+- GUI 运行与视觉（中文字形、卡片密度、折叠动画、步骤指示器、图标显示）未做自动化截图验证：本次仅完成编译、测试与构建，未在桌面启动程序。
+- 在线版本列表、依赖版本下拉、自定义镜像校验、任务中心日志滚动需实机走查；真实安装/卸载与 UAC 仍按第 10 节约定由人工执行。
+
+
 
 
 

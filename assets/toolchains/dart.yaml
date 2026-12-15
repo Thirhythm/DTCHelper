@@ -12,7 +12,7 @@ detect:
   versionArgs: ["--version"]
   versionRegex: 'Dart SDK version:\s*(\d+\.\d+\.\d+)'
   knownPaths:
-    - '%ProgramFiles%\dtcHelper\toolchains\dart\current\bin\dart.exe'
+    - '%ProgramFiles%\DTCHelper\toolchains\dart\current\bin\dart.exe'
     - 'C:\tools\dart-sdk\bin\dart.exe'
     - '%LOCALAPPDATA%\dart-sdk\bin\dart.exe'
   managedBin: bin

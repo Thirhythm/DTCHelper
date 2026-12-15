@@ -14,7 +14,7 @@ detect:
   knownPaths:
     - '%ProgramFiles%\PHP\php.exe'
     - 'C:\php\php.exe'
-    - '%ProgramFiles%\dtcHelper\toolchains\php\current\php.exe'
+    - '%ProgramFiles%\DTCHelper\toolchains\php\current\php.exe'
   managedBin: ''
 
 version:

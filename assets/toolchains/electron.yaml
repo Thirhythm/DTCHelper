@@ -48,8 +48,8 @@ uninstall:
     $npm = Get-Command npm.cmd -ErrorAction SilentlyContinue
     if (-not $npm) {
       $candidates = @(
-        (Join-Path $env:APPDATA 'dtcHelper\toolchains\node\current\npm.cmd'),
-        (Join-Path $env:ProgramFiles 'dtcHelper\toolchains\node\current\npm.cmd'),
+        (Join-Path $env:APPDATA 'DTCHelper\toolchains\node\current\npm.cmd'),
+        (Join-Path $env:ProgramFiles 'DTCHelper\toolchains\node\current\npm.cmd'),
         (Join-Path $env:ProgramFiles 'nodejs\npm.cmd'),
         (Join-Path $env:LOCALAPPDATA 'Programs\nodejs\npm.cmd')
       )

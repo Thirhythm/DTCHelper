@@ -1,0 +1,1098 @@
+//! 安装编排：版本解析、下载、便携/安装器/管理器三种安装方式。
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use crate::addons;
+use crate::detection::{ToolDetector, expand_file_pattern};
+use crate::extensions;
+use crate::models::{
+    ConfigFileSpec, InstallMode, InstallScope, MirrorOption, PackageSource, ToolDefinition,
+    render_template, version_variables,
+};
+use crate::shortcut;
+use crate::tasks::{TaskContext, TaskError};
+use crate::version::VersionResolver;
+use crate::win::archive;
+use crate::win::download::DownloadClient;
+use crate::win::elevation;
+use crate::win::env;
+use crate::win::junction;
+use crate::win::path_utils;
+use crate::win::paths::DataPaths;
+use crate::win::process::{self, ProcessRequest};
+
+pub struct InstallRequest<'a> {
+    pub tool: &'a ToolDefinition,
+    pub scope: InstallScope,
+    pub mirror_id: String,
+    /// 用户指定版本；为空时从镜像解析最新版本。
+    pub version: Option<String>,
+    /// 版本目录携带的精确下载地址（无模板工具使用）。
+    pub download_url: Option<String>,
+    /// 安装后写入的包管理器软件源；为空表示不配置。
+    pub package_source: Option<PackageSource>,
+    /// 安装完成后需要额外安装的扩展标识。
+    pub extensions: Vec<String>,
+    /// 承接编辑器扩展的编辑器（安装非编辑器工具时选择）。
+    pub editor: Option<&'a ToolDefinition>,
+    /// 需要在编辑器中安装的扩展标识。
+    pub editor_extensions: Vec<String>,
+    /// 需要一并安装的附加组件标识（如导出模板）。
+    pub addons: Vec<String>,
+    /// 是否在桌面创建快捷方式（开始菜单快捷方式始终创建）。
+    pub create_desktop_shortcut: bool,
+}
+
+struct Artifact {
+    url: String,
+    file_name: String,
+}
+
+pub struct InstallService;
+
+impl InstallService {
+    /// 只计算下载地址与文件名，不产生任何副作用（用于验证与界面预览）。
+    pub fn plan(
+        tool: &ToolDefinition,
+        scope: InstallScope,
+        mirror_id: &str,
+        version: &str,
+    ) -> Result<(String, String), TaskError> {
+        let mirror = mirror_for(tool, mirror_id);
+        let artifact = build_artifact(tool, scope, &mirror, version)?;
+        Ok((artifact.url, artifact.file_name))
+    }
+
+    pub async fn install(
+        downloads: &DownloadClient,
+        request: InstallRequest<'_>,
+        context: &TaskContext,
+    ) -> Result<String, TaskError> {
+        let tool = request.tool;
+        let scope = request.scope;
+        let mirror = mirror_for(tool, &request.mirror_id);
+
+        context.log(format!("开始安装 {}（{}）", tool.name, scope.label()));
+        context.progress(Some(0.0), Some("解析版本"));
+
+        let action = tool
+            .install_for(scope)
+            .ok_or_else(|| TaskError::failed(format!("{} 未配置{}安装方式", tool.name, scope.label())))?;
+
+        // npm 全局安装没有独立安装包，直接跳过下载阶段。
+        let package_install =
+            action.mode == InstallMode::Manager && action.manager.as_deref() == Some("npm");
+
+        let mut resolved_url = request.download_url.clone();
+        let version = match request.version.as_deref().map(str::trim) {
+            Some(requested) if !requested.is_empty() => {
+                context.log(format!("使用指定版本 {requested}"));
+                requested.to_string()
+            }
+            _ => {
+                let resolver = VersionResolver::new(downloads);
+                let resolved = resolver
+                    .resolve(tool, &mirror.id, &mirror.base_url)
+                    .await
+                    .map_err(TaskError::failed)?;
+                if resolved_url.is_none() {
+                    resolved_url = resolved.download_url.clone();
+                }
+                if resolved.from_fallback {
+                    context.warning(format!(
+                        "{}，使用内置版本 {}",
+                        resolved.note.as_deref().unwrap_or("无法获取在线版本"),
+                        resolved.version
+                    ));
+                } else {
+                    context.log(format!("镜像解析到版本 {}", resolved.version));
+                }
+                resolved.version
+            }
+        };
+
+        let mut installer_path: Option<PathBuf> = None;
+        if package_install {
+            context.log("使用 npm 全局安装，跳过下载");
+        } else {
+            let artifact = match resolved_url {
+                Some(url) => artifact_from_url(&url),
+                None => match build_artifact(tool, scope, &mirror, &version) {
+                    Ok(artifact) => artifact,
+                    Err(error) => {
+                        let url = lookup_download_url(downloads, tool, &mirror, &version).await;
+                        match url {
+                            Some(url) => artifact_from_url(&url),
+                            None => return Err(error),
+                        }
+                    }
+                },
+            };
+            context.log(format!("下载地址：{}", artifact.url));
+            context.log(format!("镜像源：{}", mirror.name));
+
+            let destination = DataPaths::downloads_dir().join(&artifact.file_name);
+            context.progress(Some(0.02), Some(&format!("下载 {}", artifact.file_name)));
+
+            let cancel_flag = context.cancel_flag();
+            let progress_context = context.clone();
+            let reporter = std::sync::Arc::new(move |received: u64, total: Option<u64>| {
+                match total.filter(|value| *value > 0) {
+                    Some(total) => progress_context.progress(
+                        Some(0.05 + 0.7 * (received as f64 / total as f64)),
+                        Some(&format!(
+                            "下载中 {} / {}",
+                            format_bytes(received),
+                            format_bytes(total)
+                        )),
+                    ),
+                    None => progress_context.progress(
+                        None,
+                        Some(&format!("下载中 {}", format_bytes(received))),
+                    ),
+                }
+            });
+
+            downloads
+                .download(
+                    &artifact.url,
+                    &destination,
+                    Some(reporter),
+                    Some(cancel_flag),
+                    Duration::from_secs(1800),
+                )
+                .await
+                .map_err(TaskError::from)?;
+            context.success(format!("下载完成：{}", destination.display()));
+            context.check_canceled()?;
+            installer_path = Some(destination);
+        }
+
+        match action.mode {
+            InstallMode::Portable => {
+                let archive_path = installer_path
+                    .as_deref()
+                    .ok_or_else(|| TaskError::failed("缺少安装包"))?;
+                install_portable(&request, &mirror, &version, archive_path, context).await?;
+            }
+            InstallMode::Installer => {
+                let installer = installer_path
+                    .as_deref()
+                    .ok_or_else(|| TaskError::failed("缺少安装包"))?;
+                run_installer(&request, &mirror, &version, installer, context).await?;
+            }
+            InstallMode::Manager => {
+                install_with_manager(&request, &mirror, &version, installer_path.as_deref(), context)
+                    .await?;
+            }
+        }
+
+        for warning in &tool.install_warnings {
+            context.warning(warning.clone());
+        }
+
+        let install_dir = match scope {
+            InstallScope::User => DataPaths::tool_current_dir(&tool.id),
+            InstallScope::System => addons::system_tool_current_dir(&tool.id),
+        }
+        .display()
+        .to_string();
+        if !request.addons.is_empty() {
+            addons::install(
+                downloads,
+                tool,
+                &mirror.base_url,
+                &version,
+                &install_dir,
+                &request.addons,
+                context,
+            )
+            .await?;
+        }
+
+        if !request.extensions.is_empty() {
+            extensions::install(tool, &request.extensions, context).await?;
+        }
+
+        if let Some(editor) = request.editor {
+            if !request.editor_extensions.is_empty() {
+                context.log(format!("在 {} 中安装语言扩展", editor.name));
+                extensions::install(editor, &request.editor_extensions, context).await?;
+            }
+        }
+
+        if let Some(source) = &request.package_source {
+            configure_package_source(tool, &mirror.base_url, source, &version, context).await?;
+        }
+
+        if tool.shortcut.is_some() {
+            create_shortcuts(&request, context).await;
+        }
+
+        let installed_version = if matches!(
+            action.mode,
+            InstallMode::Installer | InstallMode::Manager
+        ) {
+            let info = ToolDetector::detect(tool).await;
+            match info.version.filter(|value| !value.is_empty()) {
+                Some(version) => version,
+                None => version.clone(),
+            }
+        } else {
+            version.clone()
+        };
+
+        context.progress(Some(1.0), Some("安装完成"));
+        context.success(format!("{} 安装流程结束", tool.name));
+        Ok(installed_version)
+    }
+}
+
+async fn configure_package_source(
+    tool: &ToolDefinition,
+    mirror_base_url: &str,
+    source: &PackageSource,
+    version: &str,
+    context: &TaskContext,
+) -> Result<(), TaskError> {
+    context.log(format!("配置 {} 软件源：{}", tool.name, source.name));
+    let variables = install_variables(tool, mirror_base_url, version, "", None);
+    for (key, template) in &source.env {
+        let value = render_template(template, &variables).map_err(TaskError::failed)?;
+        env::set_variable(key, &value, InstallScope::User).await?;
+        context.log(format!("{key}={value}"));
+    }
+    Ok(())
+}
+
+/// 为桌面程序创建开始菜单快捷方式，并按需创建桌面快捷方式。
+async fn create_shortcuts(request: &InstallRequest<'_>, context: &TaskContext) {
+    let Some(config) = request.tool.shortcut.as_ref() else {
+        return;
+    };
+    let name = config
+        .name
+        .clone()
+        .unwrap_or_else(|| request.tool.name.clone())
+        .trim()
+        .to_string();
+    if name.is_empty() {
+        return;
+    }
+
+    context.progress(Some(0.97), Some("创建快捷方式"));
+    let Some(target) = resolve_shortcut_target(request).await else {
+        context.warning("未找到快捷方式目标程序，跳过创建快捷方式");
+        return;
+    };
+
+    shortcut::create(
+        &name,
+        &target,
+        &config.args,
+        request.create_desktop_shortcut,
+        context,
+    )
+    .await;
+}
+
+/// 解析快捷方式目标：绝对路径，或已安装程序目录中的文件名。
+async fn resolve_shortcut_target(request: &InstallRequest<'_>) -> Option<String> {
+    let config = request.tool.shortcut.as_ref()?;
+    let raw = path_utils::expand_environment(config.target.trim());
+    if raw.is_empty() {
+        return None;
+    }
+
+    let install_dir = match request.scope {
+        InstallScope::User => DataPaths::tool_current_dir(&request.tool.id),
+        InstallScope::System => addons::system_tool_current_dir(&request.tool.id),
+    };
+    let mut base_dirs = vec![if request.tool.managed_bin_relative.is_empty() {
+        install_dir
+    } else {
+        install_dir.join(&request.tool.managed_bin_relative)
+    }];
+    if let Some(detected) = ToolDetector::detect(request.tool).await.executable_path {
+        if let Some(parent) = Path::new(&detected).parent() {
+            base_dirs.push(parent.to_path_buf());
+        }
+    }
+
+    let mut candidates: Vec<String> = Vec::new();
+    if Path::new(&raw).is_absolute() {
+        candidates.push(raw.clone());
+    }
+    for directory in base_dirs {
+        candidates.push(directory.join(&raw).display().to_string());
+    }
+
+    for candidate in candidates {
+        if candidate.contains('*') {
+            if let Some(first) = expand_file_pattern(&candidate).into_iter().next() {
+                return Some(path_utils::normalize(&first));
+            }
+            continue;
+        }
+        if Path::new(&candidate).is_file() {
+            return Some(path_utils::normalize(&candidate));
+        }
+    }
+    None
+}
+
+fn mirror_for(tool: &ToolDefinition, mirror_id: &str) -> MirrorOption {
+    tool.mirrors
+        .iter()
+        .find(|mirror| mirror.id == mirror_id)
+        .cloned()
+        .unwrap_or_else(|| tool.default_mirror())
+}
+
+fn artifact_from_url(url: &str) -> Artifact {
+    let name = reqwest::Url::parse(url)
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .path_segments()
+                .and_then(|segments| segments.filter(|item| !item.is_empty()).next_back())
+                .map(str::to_string)
+        })
+        .unwrap_or_else(|| "download.bin".to_string());
+    Artifact {
+        url: url.to_string(),
+        file_name: name,
+    }
+}
+
+fn build_artifact(
+    tool: &ToolDefinition,
+    scope: InstallScope,
+    mirror: &MirrorOption,
+    version: &str,
+) -> Result<Artifact, TaskError> {
+    let base = tool.artifact_for(scope);
+    let override_artifact = mirror
+        .artifacts
+        .iter()
+        .find(|(item, _)| *item == scope)
+        .map(|(_, artifact)| artifact);
+
+    if base.is_none() && override_artifact.is_none() {
+        return Err(TaskError::failed(format!(
+            "{} 未配置{}安装包",
+            tool.name,
+            scope.label()
+        )));
+    }
+
+    let file_name_template = override_artifact
+        .and_then(|artifact| artifact.file_name.clone())
+        .or_else(|| base.and_then(|artifact| artifact.file_name.clone()));
+    let url_template = override_artifact
+        .and_then(|artifact| artifact.url.clone())
+        .or_else(|| base.and_then(|artifact| artifact.url.clone()));
+
+    let Some(url_template) = url_template.filter(|item| !item.is_empty()) else {
+        return Err(TaskError::failed(format!(
+            "{} 未配置{}下载地址",
+            tool.name,
+            scope.label()
+        )));
+    };
+
+    let mut variables = install_variables(tool, &mirror.base_url, version, "", None);
+    let file_name = match file_name_template.filter(|item| !item.is_empty()) {
+        Some(template) => render_template(&template, &variables).map_err(TaskError::failed)?,
+        None => {
+            let url = render_template(&url_template, &variables).map_err(TaskError::failed)?;
+            artifact_from_url(&url).file_name
+        }
+    };
+    variables.push(("fileName".to_string(), file_name.clone()));
+    let url = render_template(&url_template, &variables).map_err(TaskError::failed)?;
+
+    Ok(Artifact { url, file_name })
+}
+
+async fn lookup_download_url(
+    downloads: &DownloadClient,
+    tool: &ToolDefinition,
+    mirror: &MirrorOption,
+    version: &str,
+) -> Option<String> {
+    if !tool.has_version_list() {
+        return None;
+    }
+    let resolver = VersionResolver::new(downloads);
+    let entries = resolver
+        .list_versions(tool, &mirror.id, &mirror.base_url)
+        .await;
+    entries
+        .into_iter()
+        .find(|entry| entry.version == version)
+        .and_then(|entry| entry.download_url)
+}
+
+async fn install_portable(
+    request: &InstallRequest<'_>,
+    mirror: &MirrorOption,
+    version: &str,
+    archive_path: &Path,
+    context: &TaskContext,
+) -> Result<(), TaskError> {
+    let tool = request.tool;
+    let tool_dir = DataPaths::toolchains_dir().join(&tool.id);
+    std::fs::create_dir_all(&tool_dir)?;
+
+    let staging = tool_dir.join(format!(".staging_{}", millis()));
+    if staging.exists() {
+        let _ = std::fs::remove_dir_all(&staging);
+    }
+
+    context.progress(Some(0.8), Some("解压安装包"));
+    context.log(format!("解压到 {}", staging.display()));
+    let root = archive::extract(archive_path, &staging)?;
+    context.check_canceled()?;
+
+    let current_path = DataPaths::tool_current_dir(&tool.id);
+    let version_dir = DataPaths::tool_version_dir(&tool.id, &version_dir_name(version));
+
+    context.log(format!("移除旧版本入口 {}", current_path.display()));
+    junction::remove(&current_path)?;
+
+    if version_dir.exists() {
+        std::fs::remove_dir_all(&version_dir)?;
+    }
+    if path_utils::equals(
+        &root.display().to_string(),
+        &staging.display().to_string(),
+    ) {
+        std::fs::rename(&staging, &version_dir)?;
+    } else {
+        std::fs::rename(&root, &version_dir)?;
+        if staging.exists() {
+            let _ = std::fs::remove_dir_all(&staging);
+        }
+    }
+
+    prune_versions(&tool_dir, &version_dir, context);
+    junction::create(&version_dir, &current_path)?;
+    std::fs::write(DataPaths::tool_current_file(&tool.id), version)?;
+
+    let bin_dir = if tool.managed_bin_relative.is_empty() {
+        current_path.clone()
+    } else {
+        current_path.join(&tool.managed_bin_relative)
+    };
+    context.log(format!("配置用户 PATH：{}", bin_dir.display()));
+    let tool_dir_text = tool_dir.display().to_string();
+    env::remove_from_path(
+        |entry| path_utils::is_inside(entry, &tool_dir_text),
+        InstallScope::User,
+    )
+    .await?;
+    env::add_to_path(
+        &[bin_dir.display().to_string()],
+        InstallScope::User,
+    )
+    .await?;
+
+    let variables = install_variables(
+        tool,
+        &mirror.base_url,
+        version,
+        &current_path.display().to_string(),
+        None,
+    );
+    let action = tool
+        .install_for(request.scope)
+        .ok_or_else(|| TaskError::failed("缺少安装动作配置"))?;
+    for (key, template) in &action.env {
+        let value = render_template(template, &variables).map_err(TaskError::failed)?;
+        env::set_variable(key, &value, InstallScope::User).await?;
+        context.success(format!("已设置 {key}={value}"));
+    }
+
+    apply_config_file(
+        action.config_file.as_ref(),
+        &version_dir.display().to_string(),
+        &variables,
+        context,
+    );
+
+    let executable = bin_dir.join(&tool.executable);
+    verify(tool, &executable, &bin_dir, context, &[]).await;
+    context.success(format!(
+        "{} {version} 已安装到 {}",
+        tool.name,
+        version_dir.display()
+    ));
+    Ok(())
+}
+
+async fn run_installer(
+    request: &InstallRequest<'_>,
+    mirror: &MirrorOption,
+    version: &str,
+    installer: &Path,
+    context: &TaskContext,
+) -> Result<(), TaskError> {
+    let tool = request.tool;
+    let scope = request.scope;
+    let action = tool
+        .install_for(scope)
+        .ok_or_else(|| TaskError::failed("缺少安装动作配置"))?;
+
+    let variables = install_variables(
+        tool,
+        &mirror.base_url,
+        version,
+        "",
+        Some(&installer.display().to_string()),
+    );
+    let args: Vec<String> = action
+        .args
+        .iter()
+        .map(|argument| render_template(argument, &variables))
+        .collect::<Result<_, _>>()
+        .map_err(TaskError::failed)?;
+
+    let executable_template = action.executable.clone().unwrap_or_else(|| "installer".to_string());
+    let mut executable = render_template(&executable_template, &variables)
+        .map_err(TaskError::failed)?;
+    if executable == "installer" {
+        executable = installer.display().to_string();
+    } else if executable.eq_ignore_ascii_case("msiexec") {
+        executable = "msiexec.exe".to_string();
+    }
+
+    let mut extra_env: Vec<(String, String)> = Vec::new();
+    for (key, template) in &action.env {
+        let value = render_template(template, &variables).map_err(TaskError::failed)?;
+        extra_env.push((key.clone(), value));
+    }
+
+    context.progress(
+        Some(0.85),
+        Some(if scope == InstallScope::System {
+            "等待管理员授权"
+        } else {
+            "运行安装程序"
+        }),
+    );
+
+    if scope == InstallScope::User {
+        let mut request = ProcessRequest::new(executable)
+            .args(args)
+            .timeout(Duration::from_secs(1800));
+        request.extra_env = extra_env;
+        let output = process::run(request).await;
+        handle_installer_exit(&output, context)?;
+        context.success("安装程序执行完成");
+    } else {
+        context.log("将请求管理员权限，请在弹出的 UAC 窗口确认");
+        let code = elevation::run(
+            &executable,
+            &join_args(&args),
+            Duration::from_secs(1800),
+        )
+        .await
+        .map_err(TaskError::from)?;
+        if code == 3010 || code == 1641 {
+            context.warning("安装完成，需要重启系统生效");
+        } else if code != 0 {
+            return Err(TaskError::failed(format!(
+                "{} 安装失败，安装程序退出码 {code}",
+                InstallScope::System.label()
+            )));
+        }
+        context.success(format!("{} 安装程序执行完成", InstallScope::System.label()));
+    }
+
+    verify_after_installer(tool, context).await;
+    Ok(())
+}
+
+fn handle_installer_exit(
+    output: &process::ProcessOutput,
+    context: &TaskContext,
+) -> Result<(), TaskError> {
+    if output.exit_code == 3010 || output.exit_code == 1641 {
+        context.warning("安装完成，需要重启系统生效");
+        return Ok(());
+    }
+    if !output.ok() {
+        let detail = output.combined();
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!("：{detail}")
+        };
+        return Err(TaskError::failed(format!(
+            "安装程序退出码 {}{suffix}",
+            output.exit_code
+        )));
+    }
+    Ok(())
+}
+
+async fn install_with_manager(
+    request: &InstallRequest<'_>,
+    mirror: &MirrorOption,
+    version: &str,
+    installer: Option<&Path>,
+    context: &TaskContext,
+) -> Result<(), TaskError> {
+    let tool = request.tool;
+    let action = tool
+        .install_for(request.scope)
+        .ok_or_else(|| TaskError::failed("缺少安装动作配置"))?;
+    let manager = action.manager.clone().unwrap_or_default();
+
+    let variables = install_variables(
+        tool,
+        &mirror.base_url,
+        version,
+        "",
+        installer.map(|path| path.display().to_string()).as_deref(),
+    );
+    let args: Vec<String> = action
+        .args
+        .iter()
+        .map(|argument| render_template(argument, &variables))
+        .collect::<Result<_, _>>()
+        .map_err(TaskError::failed)?;
+    let mut extra_env: Vec<(String, String)> = Vec::new();
+    for (key, template) in &action.env {
+        let value = render_template(template, &variables).map_err(TaskError::failed)?;
+        extra_env.push((key.clone(), value));
+    }
+
+    if manager == "npm" {
+        return install_with_npm(
+            request,
+            mirror,
+            version,
+            &action.args,
+            &args,
+            &extra_env,
+            context,
+        )
+        .await;
+    }
+    if manager != "rustup" {
+        return Err(TaskError::failed(format!(
+            "不支持的安装管理器：{}",
+            if manager.is_empty() { "未指定" } else { &manager }
+        )));
+    }
+
+    let rustup_installer = installer
+        .ok_or_else(|| TaskError::failed("缺少 rustup 安装程序"))?;
+
+    if request.scope == InstallScope::User {
+        context.progress(Some(0.85), Some(&format!("下载 {} 工具链", tool.name)));
+        let mut process_request = ProcessRequest::new(rustup_installer.display().to_string())
+            .args(args)
+            .timeout(Duration::from_secs(2400));
+        process_request.extra_env = extra_env.clone();
+        let output = process::run(process_request).await;
+        if !output.ok() {
+            let detail = output.combined();
+            let suffix = if detail.is_empty() {
+                String::new()
+            } else {
+                format!("：{detail}")
+            };
+            return Err(TaskError::failed(format!(
+                "{manager} 安装失败，退出码 {}{suffix}",
+                output.exit_code
+            )));
+        }
+
+        if let Some(path_template) = action.path.as_deref().filter(|item| !item.is_empty()) {
+            let bin_dir = path_utils::expand_environment(
+                &render_template(path_template, &variables).map_err(TaskError::failed)?,
+            );
+            context.log(format!("配置用户 PATH：{bin_dir}"));
+            env::add_to_path(&[bin_dir.clone()], InstallScope::User).await?;
+            let executable = PathBuf::from(&bin_dir).join(&tool.executable);
+            verify(tool, &executable, Path::new(&bin_dir), context, &extra_env).await;
+        }
+    } else {
+        let base_dir = path_utils::expand_environment(
+            &render_template(
+                action
+                    .base_dir
+                    .as_deref()
+                    .unwrap_or(r"%ProgramData%\DTCHelper\rust"),
+                &variables,
+            )
+            .map_err(TaskError::failed)?,
+        );
+        let base = PathBuf::from(&base_dir);
+        let rustup_home = base.join("rustup");
+        let cargo_home = base.join("cargo");
+        let bin_dir = cargo_home.join("bin");
+
+        let argument_list = args
+            .iter()
+            .map(|argument| process::ps_quote(argument))
+            .collect::<Vec<_>>()
+            .join(",");
+        let server = find_env(&extra_env, "RUSTUP_DIST_SERVER").unwrap_or_default();
+        let update_root = find_env(&extra_env, "RUSTUP_UPDATE_ROOT").unwrap_or_default();
+        let script = format!(
+            "$ErrorActionPreference = 'Stop'\n\
+             $env:RUSTUP_HOME = {rustup_home}\n\
+             $env:CARGO_HOME = {cargo_home}\n\
+             $env:RUSTUP_DIST_SERVER = {server}\n\
+             $env:RUSTUP_UPDATE_ROOT = {update_root}\n\
+             New-Item -ItemType Directory -Force -Path $env:RUSTUP_HOME, $env:CARGO_HOME | Out-Null\n\
+             $p = Start-Process -FilePath {installer} -ArgumentList @({arguments}) -Wait -PassThru -NoNewWindow\n\
+             if ($p.ExitCode -ne 0) {{ exit $p.ExitCode }}\n\
+             [Environment]::SetEnvironmentVariable('RUSTUP_HOME', $env:RUSTUP_HOME, 'Machine')\n\
+             [Environment]::SetEnvironmentVariable('CARGO_HOME', $env:CARGO_HOME, 'Machine')\n\
+             $binDir = {bin_dir}\n\
+             $entries = @([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' | Where-Object {{ $_ -and $_.Trim() -ne '' -and $_.Trim().ToLower() -ne $binDir.ToLower() }})\n\
+             $newPath = (@($binDir) + $entries) -join ';'\n\
+             [Environment]::SetEnvironmentVariable('Path', $newPath, 'Machine')\n",
+            rustup_home = process::ps_quote(&rustup_home.display().to_string()),
+            cargo_home = process::ps_quote(&cargo_home.display().to_string()),
+            server = process::ps_quote(&server),
+            update_root = process::ps_quote(&update_root),
+            installer = process::ps_quote(&rustup_installer.display().to_string()),
+            arguments = argument_list,
+            bin_dir = process::ps_quote(&bin_dir.display().to_string()),
+        );
+
+        context.progress(
+            Some(0.85),
+            Some(&format!("下载 {} 工具链（需要管理员权限）", tool.name)),
+        );
+        let code = elevation::run_powershell(&script, Duration::from_secs(2700))
+            .await
+            .map_err(TaskError::from)?;
+        if code != 0 {
+            return Err(TaskError::failed(format!(
+                "{} {} 安装失败，退出码 {code}",
+                InstallScope::System.label(),
+                tool.name
+            )));
+        }
+
+        let mut verify_env = vec![
+            ("RUSTUP_HOME".to_string(), rustup_home.display().to_string()),
+            ("CARGO_HOME".to_string(), cargo_home.display().to_string()),
+        ];
+        verify_env.extend(extra_env.clone());
+        let executable = bin_dir.join(&tool.executable);
+        verify(tool, &executable, &bin_dir, context, &verify_env).await;
+    }
+
+    context.success(format!("{} {version} 安装完成", tool.name));
+    Ok(())
+}
+
+fn find_env(env: &[(String, String)], key: &str) -> Option<String> {
+    env.iter()
+        .find(|(name, _)| name == key)
+        .map(|(_, value)| value.clone())
+}
+
+async fn install_with_npm(
+    request: &InstallRequest<'_>,
+    mirror: &MirrorOption,
+    version: &str,
+    raw_args: &[String],
+    args: &[String],
+    extra_env: &[(String, String)],
+    context: &TaskContext,
+) -> Result<(), TaskError> {
+    let tool = request.tool;
+    let Some(npm) = find_npm() else {
+        return Err(TaskError::failed("未找到 npm，请先安装 Node.js（含 npm）"));
+    };
+    let action = tool
+        .install_for(request.scope)
+        .ok_or_else(|| TaskError::failed("缺少安装动作配置"))?;
+
+    context.progress(Some(0.85), Some(&format!("npm 全局安装 {}", tool.name)));
+    context.log(format!("执行：{npm} {}", raw_args.join(" ")));
+    let mut process_request = ProcessRequest::new(npm.clone())
+        .args(args)
+        .timeout(Duration::from_secs(1200));
+    process_request.extra_env = extra_env.to_vec();
+    process_request.run_in_shell = true;
+    let output = process::run(process_request).await;
+    if !output.ok() {
+        let detail = output.combined();
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!("：{detail}")
+        };
+        return Err(TaskError::failed(format!(
+            "npm 安装失败，退出码 {}{suffix}",
+            output.exit_code
+        )));
+    }
+
+    if let Some(path_template) = action.path.as_deref().filter(|item| !item.is_empty()) {
+        let variables = install_variables(tool, &mirror.base_url, version, "", None);
+        let bin_dir = path_utils::expand_environment(
+            &render_template(path_template, &variables).map_err(TaskError::failed)?,
+        );
+        context.log(format!("配置用户 PATH：{bin_dir}"));
+        env::add_to_path(&[bin_dir.clone()], InstallScope::User).await?;
+        let executable = PathBuf::from(&bin_dir).join(&tool.executable);
+        verify(tool, &executable, Path::new(&bin_dir), context, extra_env).await;
+    }
+    context.success(format!("{} {version} 安装完成", tool.name));
+    Ok(())
+}
+
+fn find_npm() -> Option<String> {
+    let path_value = std::env::var("Path")
+        .or_else(|_| std::env::var("PATH"))
+        .unwrap_or_default();
+    let mut candidates: Vec<String> = path_utils::split_path(&path_value)
+        .into_iter()
+        .map(|entry| format!("{}\\npm.cmd", entry.replace('"', "")))
+        .collect();
+    candidates.push(
+        DataPaths::tool_current_dir("node")
+            .join("npm.cmd")
+            .display()
+            .to_string(),
+    );
+    let program_files =
+        std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
+    candidates.push(
+        Path::new(&program_files)
+            .join("DTCHelper")
+            .join("toolchains")
+            .join("node")
+            .join("current")
+            .join("npm.cmd")
+            .display()
+            .to_string(),
+    );
+    candidates.push(r"%ProgramFiles%\nodejs\npm.cmd".to_string());
+    candidates.push(r"%LOCALAPPDATA%\Programs\nodejs\npm.cmd".to_string());
+
+    for candidate in candidates {
+        let expanded = path_utils::expand_environment(&candidate);
+        if Path::new(&expanded).is_file() {
+            return Some(expanded);
+        }
+    }
+    None
+}
+
+async fn verify(
+    tool: &ToolDefinition,
+    executable: &Path,
+    bin_dir: &Path,
+    context: &TaskContext,
+    extra_env: &[(String, String)],
+) {
+    let resolved = resolve_executable(executable);
+    let Some(resolved) = resolved else {
+        context.warning(format!("未找到安装后的可执行文件：{}", executable.display()));
+        return;
+    };
+
+    let mut environment = env::build_environment(&[bin_dir.display().to_string()]);
+    for (key, value) in extra_env {
+        environment.retain(|(name, _)| name != key);
+        environment.push((key.clone(), value.clone()));
+    }
+    let lower = resolved.to_lowercase();
+    let mut request = ProcessRequest::new(resolved)
+        .args(tool.version_args.clone())
+        .timeout(Duration::from_secs(20));
+    request.extra_env = environment;
+    request.run_in_shell = lower.ends_with(".cmd") || lower.ends_with(".bat");
+
+    let output = process::run(request).await;
+    if output.ok() || !output.combined().is_empty() {
+        let first_line = output
+            .combined()
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .to_string();
+        context.success(format!("验证：{first_line}"));
+    } else {
+        context.warning(format!(
+            "安装完成，但版本验证失败（退出码 {}）",
+            output.exit_code
+        ));
+    }
+}
+
+fn resolve_executable(executable: &Path) -> Option<String> {
+    let text = executable.display().to_string();
+    if text.contains('*') {
+        return expand_file_pattern(&text).into_iter().next();
+    }
+    if executable.is_file() {
+        Some(text)
+    } else {
+        None
+    }
+}
+
+async fn verify_after_installer(tool: &ToolDefinition, context: &TaskContext) {
+    context.log("等待安装结果生效…");
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let info = ToolDetector::detect(tool).await;
+    if info.is_installed() {
+        match info.version.as_deref() {
+            Some(version) => context.success(format!(
+                "验证：{version}（{}）",
+                info.executable_path.unwrap_or_default()
+            )),
+            None => context.success(format!(
+                "验证：已安装（{}）",
+                info.executable_path.unwrap_or_default()
+            )),
+        }
+    } else {
+        context.warning(format!(
+            "安装程序已结束，但未检测到 {}，请点击刷新检测确认",
+            tool.name
+        ));
+    }
+}
+
+fn prune_versions(tool_dir: &Path, keep: &Path, context: &TaskContext) {
+    let Ok(entries) = std::fs::read_dir(tool_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_dir() {
+            continue;
+        }
+        let name = path
+            .file_name()
+            .map(|item| item.to_string_lossy().to_string())
+            .unwrap_or_default();
+        if name == "current" || name.starts_with('.') {
+            continue;
+        }
+        if path_utils::equals(&path.display().to_string(), &keep.display().to_string()) {
+            continue;
+        }
+        match std::fs::remove_dir_all(&path) {
+            Ok(()) => context.log(format!("已删除旧版本目录 {}", path.display())),
+            Err(_) => context.warning(format!("无法删除旧版本目录 {}", path.display())),
+        }
+    }
+}
+
+fn apply_config_file(
+    spec: Option<&ConfigFileSpec>,
+    directory: &str,
+    variables: &[(String, String)],
+    context: &TaskContext,
+) {
+    let Some(spec) = spec else {
+        return;
+    };
+    let (Ok(from), Ok(to)) = (
+        render_template(&spec.from, variables),
+        render_template(&spec.to, variables),
+    ) else {
+        return;
+    };
+    let target = Path::new(directory).join(&to);
+    if target.exists() {
+        return;
+    }
+    let source = Path::new(directory).join(&from);
+    if source.exists() {
+        if std::fs::copy(&source, &target).is_ok() {
+            context.log(format!("已根据 {from} 生成 {to}"));
+        }
+    }
+}
+
+fn install_variables(
+    tool: &ToolDefinition,
+    mirror_base_url: &str,
+    version: &str,
+    install_dir: &str,
+    installer: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut variables = tool.builtin_variables();
+    variables.push((
+        "mirror".to_string(),
+        path_utils::trim_url(mirror_base_url),
+    ));
+    variables.push(("installDir".to_string(), install_dir.to_string()));
+    variables.extend(version_variables(tool, version));
+    if let Some(installer) = installer {
+        variables.push(("installer".to_string(), installer.to_string()));
+    }
+    variables
+}
+
+fn version_dir_name(version: &str) -> String {
+    let sanitized: String = version
+        .trim()
+        .chars()
+        .map(|character| {
+            if matches!(character, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+                '_'
+            } else {
+                character
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        "unknown".to_string()
+    } else {
+        sanitized
+    }
+}
+
+fn millis() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_millis())
+        .unwrap_or_default()
+}
+
+fn join_args(args: &[String]) -> String {
+    args.iter()
+        .map(|argument| {
+            if argument.is_empty() || argument.contains(' ') || argument.contains('\t') {
+                format!("\"{}\"", argument.replace('"', "\\\""))
+            } else {
+                argument.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// 字节数转可读文本。
+pub fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 4] = ["B", "KB", "MB", "GB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{value:.1} {}", UNITS[unit])
+    }
+}

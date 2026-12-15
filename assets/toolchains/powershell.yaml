@@ -14,7 +14,7 @@ detect:
   knownPaths:
     - '%ProgramFiles%\PowerShell\7\pwsh.exe'
     - '%ProgramFiles%\PowerShell\7-preview\pwsh.exe'
-    - '%ProgramFiles%\dtcHelper\toolchains\powershell\current\pwsh.exe'
+    - '%ProgramFiles%\DTCHelper\toolchains\powershell\current\pwsh.exe'
   managedBin: ''
 
 version:

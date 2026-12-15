@@ -15,7 +15,7 @@ detect:
     - '%ProgramFiles%\Sublime Text\subl.exe'
     - '%ProgramFiles%\Sublime Text 3\subl.exe'
     - '%LOCALAPPDATA%\Programs\Sublime Text\subl.exe'
-    - '%ProgramFiles%\dtcHelper\toolchains\sublime\current\subl.exe'
+    - '%ProgramFiles%\DTCHelper\toolchains\sublime\current\subl.exe'
   managedBin: ''
 
 version:
