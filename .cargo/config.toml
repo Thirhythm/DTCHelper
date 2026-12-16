@@ -1,0 +1,8 @@
+# 静态链接 MSVC CRT（UCRT + VCRUNTIME），产物不依赖 VC++ 可再发行组件包
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+# 让 build script / 依赖的 C 代码也使用静态 CRT
+[env]
+CFLAGS_x86_64_pc_windows_msvc = "/MT"
+CXXFLAGS_x86_64_pc_windows_msvc = "/MT"
