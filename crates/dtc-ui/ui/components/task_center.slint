@@ -1,0 +1,207 @@
+﻿//! 任务中心：任务列表、日志与重试入口。
+
+import { Button, ListView, ProgressIndicator } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { IconButton } from "widgets.slint";
+import { LogRowUI, TaskRowUI } from "models.slint";
+
+export component TaskCenter inherits Rectangle {
+    in property <[TaskRowUI]> tasks;
+    in property <string> selected-task-id;
+    in property <string> selected-task-title;
+    in property <string> selected-task-message;
+    in property <bool> selected-task-active;
+    in property <bool> selected-task-retryable;
+    in property <bool> selected-task-can-switch-source;
+    in property <[LogRowUI]> selected-task-logs;
+
+    callback close();
+    callback clear-finished();
+    callback select-task(string);
+    callback retry-task(string, int);
+    callback cancel-task(string);
+
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #00000055;
+
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 860px;
+                    height: 520px;
+                    background: Theme.surface-color;
+                    border-width: 1px;
+                    border-color: Theme.border-color;
+                    border-radius: 10px;
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 14px;
+
+                            VerticalLayout {
+                                width: 280px;
+                                spacing: 6px;
+
+                                HorizontalLayout {
+                                    height: 28px;
+                                    vertical-stretch: 0;
+                                    spacing: 8px;
+                                    Text {
+                                        text: "任务列表";
+                                        color: Theme.text-color;
+                                        font-size: 13px;
+                                        font-weight: 600;
+                                        vertical-alignment: center;
+                                        horizontal-stretch: 0;
+                                    }
+                                    Rectangle { }
+                                    IconButton {
+                                        kind: 1;
+                                        clicked => {
+                                            root.clear-finished();
+                                        }
+                                    }
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border-color; }
+
+                                if root.tasks.length == 0 : Text {
+                                    text: "暂无后台任务";
+                                    color: Theme.muted-color;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                ListView {
+                                    for task in root.tasks: Rectangle {
+                                        height: 62px;
+                                        background: task.id == root.selected-task-id ? Theme.surface-muted : transparent;
+                                        border-radius: 6px;
+
+                                        VerticalLayout {
+                                            padding: 8px;
+                                            spacing: 3px;
+                                            Text {
+                                                text: task.title;
+                                                color: Theme.text-color;
+                                                font-size: 13px;
+                                                overflow: elide;
+                                            }
+                                            Text {
+                                                text: task.status == 0 ? "排队中" : task.status == 1 ? "执行中" : task.status == 2 ? "已完成" : task.status == 3 ? "失败" : "已取消";
+                                                color: task.status == 3 ? Theme.danger-color : task.status == 2 ? Theme.success-color : Theme.muted-color;
+                                                font-size: 12px;
+                                            }
+                                            if task.active : ProgressIndicator {
+                                                progress: task.progress;
+                                            }
+                                        }
+
+                                        TouchArea {
+                                            clicked => {
+                                                root.select-task(task.id);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Rectangle { width: 1px; background: Theme.border-color; }
+
+                            VerticalLayout {
+                                spacing: 8px;
+
+                                HorizontalLayout {
+                                    spacing: 8px;
+                                    Text {
+                                        text: root.selected-task-title;
+                                        color: Theme.text-color;
+                                        font-size: 14px;
+                                        font-weight: 600;
+                                        overflow: elide;
+                                        vertical-alignment: center;
+                                    }
+                                    Rectangle { }
+                                    if root.selected-task-retryable : Button {
+                                        text: "重试";
+                                        clicked => {
+                                            root.retry-task(root.selected-task-id, 0);
+                                        }
+                                    }
+                                    if root.selected-task-can-switch-source : Button {
+                                        text: "换源重试";
+                                        clicked => {
+                                            root.retry-task(root.selected-task-id, 1);
+                                        }
+                                    }
+                                    if root.selected-task-active : Button {
+                                        text: "取消";
+                                        clicked => {
+                                            root.cancel-task(root.selected-task-id);
+                                        }
+                                    }
+                                }
+
+                                Text {
+                                    text: root.selected-task-message;
+                                    color: Theme.muted-color;
+                                    font-size: 12px;
+                                    overflow: elide;
+                                }
+
+                                Rectangle { height: 1px; background: Theme.border-color; }
+
+                                if root.selected-task-logs.length == 0 : Text {
+                                    text: "暂无日志";
+                                    color: Theme.muted-color;
+                                    horizontal-alignment: center;
+                                    vertical-alignment: center;
+                                }
+
+                                ListView {
+                                    for entry in root.selected-task-logs: HorizontalLayout {
+                                        height: 20px;
+                                        spacing: 10px;
+                                        Text {
+                                            text: entry.time;
+                                            color: Theme.muted-color;
+                                            font-size: 12px;
+                                            width: 64px;
+                                            vertical-alignment: center;
+                                        }
+                                        Text {
+                                            text: entry.message;
+                                            color: entry.level == 3 ? Theme.danger-color : entry.level == 2 ? Theme.warning-color : entry.level == 1 ? Theme.success-color : Theme.text-color;
+                                            font-size: 12px;
+                                            overflow: elide;
+                                            vertical-alignment: center;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            height: 32px;
+                            vertical-stretch: 0;
+                            Rectangle { }
+                            Button {
+                                text: "关闭";
+                                clicked => {
+                                    root.close();
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -3,6 +3,7 @@ pub mod clock;
 pub mod download;
 pub mod elevation;
 pub mod env;
+pub mod hash;
 pub mod junction;
 pub mod path_utils;
 pub mod paths;

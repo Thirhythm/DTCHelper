@@ -44,9 +44,13 @@ artifacts:
   user:
     fileName: 'node-v{{version}}-win-x64.zip'
     url: '{{mirror}}/v{{version}}/{{fileName}}'
+    checksums:
+      url: '{{mirror}}/v{{version}}/SHASUMS256.txt'
   system:
     fileName: 'node-v{{version}}-x64.msi'
     url: '{{mirror}}/v{{version}}/{{fileName}}'
+    checksums:
+      url: '{{mirror}}/v{{version}}/SHASUMS256.txt'
 
 install:
   user:

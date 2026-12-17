@@ -19,6 +19,7 @@ zip = { version = "2", default-features = false, features = ["deflate"] }
 junction = "2"
 regex = { version = "1", default-features = false, features = ["std", "perf", "unicode-perl"] }
 serde_json = "1"
+sha2 = "0.10"
 rfd = "0.15"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Globalization", "Win32_System_SystemInformation", "Win32_System_LibraryLoader"] }
 

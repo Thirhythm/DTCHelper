@@ -10,7 +10,11 @@ Windows 桌面端的开发者工具链助手：检测本机环境，安装与升
 
 - **工具链检测**：扫描受管安装目录、常见安装路径与 PATH，读取版本并区分「已安装 / 可升级 / 未安装」；先展示定位结果，版本探测在后台补齐。
 - **安装与升级**：支持用户级（免管理员）与系统级（UAC 提权）两种范围，可指定历史版本；同一工具只保留一个版本。安装向导按「安装配置 → 镜像配置 → 扩展选项」分步引导，无对应内容的步骤自动跳过。
-- **后台任务**：下载（含进度显示与系统代理识别）、解压、执行命令均在任务队列中运行，可实时查看日志，支持取消。
+- **后台任务**：下载（含进度显示、断点续传与系统代理识别）、解压、执行命令均在任务队列中运行，可实时查看日志，支持取消。
+- **下载校验与容错**：支持 `sha256` 或 `SHASUMS256.txt` 一类校验文件，下载后校验失败会删除文件；下载或校验失败自动按顺序切换下一个镜像。
+- **缓存复用与失败回滚**：已下载文件校验通过时直接复用，重装不再重复下载；便携式安装会先备份旧版本，切换入口、PATH 或环境变量失败时自动恢复原版本与入口。
+- **日志与错误建议**：启动、任务与崩溃信息写入 `%APPDATA%\DTCHelper\logs\`（2 MB 轮转，保留 3 份）；任务失败时按网络、证书、权限、磁盘等类型给出处理建议，并可在任务中心直接重试或换源重试。
+- **环境体检**：检查 PATH 重复项与失效目录、受管目录中未被引用的版本目录、断链或缺失的入口联接、指向不存在路径的环境变量；用户级问题可在设置页一键修复（移除条目、删除目录、重建联接、删除变量），系统级只报告不自动修改。
 - **多下载源与软件源**：每个工具内置 npmmirror、清华 TUNA、阿里云、goproxy.cn 等下载镜像，安装时可切换或填写自定义镜像；包管理器软件源（如 npm registry、pip index、GOPROXY）可单独选择或选择不配置。
 - **YAML 工具配置**：内置 56 个工具链配置，支持在用户目录放置自定义 YAML 覆盖或新增工具，加载时做结构校验。
 - **自定义流程**：导入 YAML 流程文件并执行下载、解压、命令、PATH、环境变量等步骤，流程同样做 Schema 校验。
@@ -44,8 +48,10 @@ Windows 桌面端的开发者工具链助手：检测本机环境，安装与升
 
 - **首页**：只展示本应用安装过的工具链，显示状态、版本、路径，支持升级、重装、打开目录、卸载。
 - **工具链安装**：展示全部内置与自定义工具，按分类折叠分组，页面下方可展开「自定义流程」区域，导入、运行、删除流程。
-- **设置**：默认安装范围、默认软件源配置、工具链配置重载、下载缓存清理、本地目录入口。
+- **搜索与筛选**：首页与安装页顶部提供搜索框，可按名称、标识、描述或分类过滤；安装页另支持「仅已安装」筛选与「按名称排序」，搜索时自动展开命中的分类。
+- **设置**：默认安装范围、默认软件源配置、工具链配置重载、下载缓存清理、环境体检、本地目录入口（含日志目录）。
 - **底部任务栏**：显示任务队列与实时日志。
+- **任务中心**：查看任务列表与日志；失败或取消的任务可「重试」，安装类任务还可「换源重试」。
 
 工具卡片按窗口宽度自适应 1–4 列。
 
@@ -81,17 +87,22 @@ powershell -ExecutionPolicy Bypass -File .\export.ps1
 # 单元测试与集成测试
 cargo test --workspace --tests
 
-# 静态检查
-cargo check --workspace --all-targets
+# 格式与静态检查（CI 同款，clippy 告警视为错误）
+cargo fmt --all --check
+cargo clippy --workspace --all-targets -- -D warnings
 
 # 运行时自检工具
 cargo run -p dtc-core --bin dtc-verify -- all
 cargo run -p dtc-core --bin dtc-verify -- detect node   # 检测指定工具
 cargo run -p dtc-core --bin dtc-verify -- versions node # 解析最新版与历史版本
+cargo run -p dtc-core --bin dtc-verify -- checksum .\\Cargo.toml # 计算文件 SHA-256
 cargo run -p dtc-core --bin dtc-verify -- matrix        # 全量工具矩阵回归
+cargo run -p dtc-core --bin dtc-verify -- health        # 环境体检（只读）
 ```
 
-`dtc-verify` 其余命令：`paths`、`archive`、`archive-roundtrip`、`junction`、`process`、`env`、`env-write-test`、`download`、`settings`、`plan`、`task`、`flows`、`flow`。
+`dtc-verify` 其余命令：`paths`、`archive`、`archive-roundtrip`、`junction`、`process`、`env`、`env-write-test`、`download`、`checksum`、`settings`、`plan`、`task`、`flows`、`flow`、`health`。
+
+CI（`.github/workflows/ci.yml`）在 Windows runner 上对 push 到 `main` 与所有 PR 执行 `fmt` → `clippy -D warnings` → `test`。
 
 测试文件：
 
@@ -107,8 +118,8 @@ cargo run -p dtc-core --bin dtc-verify -- matrix        # 全量工具矩阵回�
 | `%APPDATA%\DTCHelper\settings.json` | 设置、安装记录（`installs`） |
 | `%APPDATA%\DTCHelper\flows\` | 自定义流程 YAML |
 | `%APPDATA%\DTCHelper\toolchains\` | 用户自定义 / 覆盖的工具链 YAML |
-| `%APPDATA%\DTCHelper\downloads\` | 下载缓存 |
-| `%APPDATA%\DTCHelper\logs\` | 日志 |
+| `%APPDATA%\DTCHelper\downloads\` | 下载缓存（未完成的 `.part` 会在下次同源下载时续传） |
+| `%APPDATA%\DTCHelper\logs\` | 日志（`app.log`，超过 2 MB 轮转，保留 3 份） |
 | `%APPDATA%\DTCHelper\icons\` | 工具图标缓存 |
 | `%LOCALAPPDATA%\DTCHelper\toolchains\<toolId>\<version>` | 用户级受管安装的版本目录 |
 | `%LOCALAPPDATA%\DTCHelper\toolchains\<toolId>\current` | 指向当前版本的目录联接，`current.txt` 记录版本号 |
@@ -131,15 +142,24 @@ crates/
 │   │   ├── addons.rs           # 附加组件下载与解压
 │   │   ├── shortcut.rs         # 开始菜单 / 桌面快捷方式
 │   │   ├── settings.rs         # settings.json 读写
+│   │   ├── logging.rs          # 日志轮转与崩溃记录
+│   │   ├── health.rs           # 环境体检（PATH、版本目录、入口联接、环境变量）
 │   │   ├── tasks.rs            # 后台任务队列、日志与进度
 │   │   ├── win/                # 下载、解压、环境变量、PATH、提权、进程、目录联接、主题
 │   │   └── bin/verify.rs       # dtc-verify 自检工具
 │   └── tests/                  # 集成测试
-├── dtc-ui/                     # Slint 界面（ui/app.slint、ui/theme.slint）
+├── dtc-ui/                     # Slint 界面
+│   ├── ui/app.slint            # 主窗口：侧栏、页面切换与对话框装配
+│   ├── ui/theme.slint          # 主题色板
+│   └── ui/components/          # 拆出的组件：图标、基础控件、工具列表、搜索栏、设置页、安装对话框、任务中心、确认框
 └── dtc-app/                    # 应用入口、状态管理与视图绑定
+    └── src/state.rs            # 状态骨架（类型、启动、回调绑定）
+        src/state/              # dialog / flows / health / icons / tasks / uninstall / view 子模块
 assets/toolchains/              # 内置工具链 YAML（唯一来源，打包时复制到 exe 旁）
 export.ps1                      # 打包脚本
-docs/                           # 设计与重构记录
+rustfmt.toml                    # 格式化配置
+.github/workflows/ci.yml        # fmt + clippy + test 质量门禁
+docs/                           # 设计与重构记录、优化路线
 ```
 
 ## 工具链 YAML 配置
@@ -191,9 +211,13 @@ artifacts:
   user:
     fileName: 'node-v{{version}}-win-x64.zip'
     url: '{{mirror}}/v{{version}}/{{fileName}}'
+    checksums:
+      url: '{{mirror}}/v{{version}}/SHASUMS256.txt'
   system:
     fileName: 'node-v{{version}}-x64.msi'
     url: '{{mirror}}/v{{version}}/{{fileName}}'
+    checksums:
+      url: '{{mirror}}/v{{version}}/SHASUMS256.txt'
 
 install:
   user:
@@ -235,7 +259,11 @@ defaultMirror: npmmirror
 - **通配符**：`detect.executable`、`knownPaths`、`shortcut.target` 支持 `*`（如 Godot 的 `Godot_v*_win64.exe`）。
 - **扩展**（`extensions`）：声明 id、展示名、是否默认勾选、适用的语言工具链 `languages` 以及生效后写入的 `locale` / `localeFile`。
 - **附加组件**（`addons`）：声明名称、下载地址、目标目录，可在安装时勾选一并安装（如 Godot 导出模板）。
-- **镜像**：`mirrors` 可写成列表或 `id: {...}` 映射；仅配置单一官方源时不显示下载源选择。
+- **镜像**：`mirrors` 可写成列表或 `id: {...}` 映射；仅配置单一官方源时不显示下载源选择。下载、校验失败或镜像不可用时，按配置顺序自动尝试下一个镜像。
+- **校验**（`artifacts.*`）：`sha256` 直接给出期望哈希（支持模板变量）；`checksums.url` 指向 `SHASUMS256.txt` 一类校验文件，`checksums.file` 可指定文件名字模板（默认使用安装包文件名）。校验失败会删除下载文件并切换镜像；未配置时跳过校验。
+- **断点续传**：下载中断或取消后保留 `.part` 与 `.part.url`，下次从同一地址续传；服务器不支持 `Range` 时自动从头下载。
+- **缓存复用**：`%APPDATA%\DTCHelper\downloads\` 中已存在同名校验通过的文件时直接复用；未配置 SHA-256 的工具不做缓存复用。
+- **失败回滚**：便携安装解压到临时目录并备份旧版本目录，安装成功后才会清理旧版本；任一步失败会恢复旧版本目录、`current` 联接、`current.txt`、PATH 与环境变量。
 - **软件源**（`packageSources`）：每个软件源声明 `name`、是否默认（`default`）与 `env` 环境变量映射，安装时在「镜像配置」步骤选择其一或「不配置」。
 - **卸载**：`uninstall` 支持 `displayName`（注册表匹配）、`args`、`script`（自定义 PowerShell）与 `envKeys`。
 - 支持标量代替单元素列表（如 `versionArgs: "--version"`、`urls:` 单条地址）。
@@ -286,3 +314,6 @@ steps:
 - 发布版可执行文件未签名，首次运行可能触发 SmartScreen 提示。
 - 版本探测需要执行工具自身的 `--version` 等命令，个别工具（如部分 Electron / JVM 编辑器）首次探测可能稍慢；可在配置中关闭 `detect` 版本探测。
 - 下载缓存默认保留，可在设置页查看占用并手动清理，或开启「任务结束后自动清除缓存」。
+- 校验依赖工具配置：目前 Node.js 已接入官方 `SHASUMS256.txt`，其余工具未配置校验时只做 HTTP 层校验，不会阻止安装，也不会复用下载缓存。
+- 失败回滚覆盖便携式安装的版本目录、入口联接、PATH 与环境变量；`installer` / `manager` 模式由工具自身安装器管理，暂不做回滚。扩展、附加组件或快捷方式在主体安装成功后失败时，主工具会保留。
+- 遇到异常或崩溃时，可在「设置 → 本地目录 → 日志目录」找到 `app.log`；日志中会记录任务分类错误与处理建议。

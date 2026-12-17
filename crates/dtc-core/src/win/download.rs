@@ -1,4 +1,4 @@
-//! 下载客户端：跟随系统代理、支持取消与进度、`.part` 落盘后原子改名。
+//! 下载客户端：跟随系统代理、支持断点续传、取消与进度、`.part` 落盘后原子改名。
 
 use std::fmt;
 use std::path::{Path, PathBuf};
@@ -57,8 +57,7 @@ impl SystemProxy {
         use winreg::RegKey;
         use winreg::enums::HKEY_CURRENT_USER;
 
-        const SETTINGS: &str =
-            r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        const SETTINGS: &str = r"Software\Microsoft\Windows\CurrentVersion\Internet Settings";
 
         let hkcu = RegKey::predef(HKEY_CURRENT_USER);
         let Ok(key) = hkcu.open_subkey(SETTINGS) else {
@@ -105,11 +104,9 @@ impl SystemProxy {
                 .find(|(item, _)| item == scheme)
                 .map(|(_, server)| server.clone())
         };
-        find("https").or_else(|| find("http")).or_else(|| {
-            self.servers
-                .first()
-                .map(|(_, server)| server.clone())
-        })
+        find("https")
+            .or_else(|| find("http"))
+            .or_else(|| self.servers.first().map(|(_, server)| server.clone()))
     }
 
     fn is_bypassed(&self, host: &str) -> bool {
@@ -144,10 +141,9 @@ fn parse_servers(raw: &str) -> Vec<(String, String)> {
             continue;
         }
         match item.split_once('=') {
-            Some((scheme, server)) => servers.push((
-                scheme.trim().to_lowercase(),
-                server.trim().to_string(),
-            )),
+            Some((scheme, server)) => {
+                servers.push((scheme.trim().to_lowercase(), server.trim().to_string()))
+            }
             None => servers.push(("http".to_string(), item.to_string())),
         }
     }
@@ -161,7 +157,9 @@ fn wildcard_match(pattern: &str, host: &str) -> bool {
     let (mut star, mut mark) = (None, 0);
 
     while host_index < host.len() {
-        if pattern_index < pattern.len() && (pattern[pattern_index] == '?' || pattern[pattern_index] == host[host_index]) {
+        if pattern_index < pattern.len()
+            && (pattern[pattern_index] == '?' || pattern[pattern_index] == host[host_index])
+        {
             pattern_index += 1;
             host_index += 1;
         } else if pattern_index < pattern.len() && pattern[pattern_index] == '*' {
@@ -226,7 +224,7 @@ impl DownloadClient {
 
     /// 获取文本内容（跟随重定向、去除 BOM）。
     pub async fn get_string(&self, url: &str, timeout: Duration) -> Result<String, DownloadError> {
-        let response = self.send(url, timeout, false).await?;
+        let response = self.send(url, timeout, false, None).await?;
         let status = response.status().as_u16();
         if status >= 400 {
             return Err(DownloadError::Http(format!("HTTP {status}")));
@@ -240,7 +238,7 @@ impl DownloadClient {
 
     /// 获取二进制内容（跟随重定向），用于品牌图标等小文件。
     pub async fn get_bytes(&self, url: &str, timeout: Duration) -> Result<Vec<u8>, DownloadError> {
-        let response = self.send(url, timeout, false).await?;
+        let response = self.send(url, timeout, false, None).await?;
         let status = response.status().as_u16();
         if status >= 400 {
             return Err(DownloadError::Http(format!("HTTP {status}")));
@@ -262,11 +260,14 @@ impl DownloadClient {
 
     /// HEAD 请求并返回状态码（跟随重定向），用于地址可达性校验。
     pub async fn probe(&self, url: &str, timeout: Duration) -> Result<u16, DownloadError> {
-        let response = self.send(url, timeout, true).await?;
+        let response = self.send(url, timeout, true, None).await?;
         Ok(response.status().as_u16())
     }
 
     /// 下载文件到 `destination`，先写入 `.part` 再重命名。
+    ///
+    /// 已存在同源 `.part` 时通过 `Range` 续传；取消或网络中断会保留 `.part`，
+    /// 下次下载同一地址时从断点继续。
     pub async fn download(
         &self,
         url: &str,
@@ -279,39 +280,71 @@ impl DownloadClient {
             tokio::fs::create_dir_all(parent).await?;
         }
         let part = PathBuf::from(format!("{}.part", destination.display()));
+        let marker = PathBuf::from(format!("{}.part.url", destination.display()));
 
-        let mut response = self.send(url, timeout, false).await?;
+        let mut start = resume_offset(&part, &marker, url).await;
+        let mut response = self
+            .send(url, timeout, false, (start > 0).then_some(start))
+            .await?;
+        if response.status().as_u16() == 416 && start > 0 {
+            // `.part` 比服务器文件还长（换过版本或文件已变更），丢弃后从头下载。
+            let _ = tokio::fs::remove_file(&part).await;
+            let _ = tokio::fs::remove_file(&marker).await;
+            start = 0;
+            response = self.send(url, timeout, false, None).await?;
+        }
         let status = response.status().as_u16();
         if status >= 400 {
+            let _ = tokio::fs::remove_file(&part).await;
+            let _ = tokio::fs::remove_file(&marker).await;
             return Err(DownloadError::Http(format!("下载失败 HTTP {status}")));
         }
-        if part.exists() {
-            let _ = tokio::fs::remove_file(&part).await;
-        }
 
-        let total = response.content_length().filter(|value| *value > 0);
-        let mut file = tokio::fs::File::create(&part).await?;
-        let mut received: u64 = 0;
+        let resuming = status == 206 && start > 0;
+        if !resuming {
+            start = 0;
+        }
+        let total = if resuming {
+            content_range_total(&response)
+        } else {
+            response.content_length().filter(|value| *value > 0)
+        };
+        let mut file = if resuming {
+            tokio::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&part)
+                .await?
+        } else {
+            tokio::fs::File::create(&part).await?
+        };
+        let _ = tokio::fs::write(&marker, url).await;
+
+        let mut received: u64 = start;
+        if start > 0 {
+            if let Some(handler) = &on_progress {
+                handler(received, total);
+            }
+        }
 
         loop {
             let chunk = match tokio::time::timeout(timeout, response.chunk()).await {
                 Ok(Ok(Some(chunk))) => chunk,
                 Ok(Ok(None)) => break,
                 Ok(Err(error)) => {
-                    let _ = tokio::fs::remove_file(&part).await;
+                    // 保留 `.part`，下次从断点续传。
                     return Err(self.map_request_error(error, url));
                 }
                 Err(_) => {
-                    let _ = tokio::fs::remove_file(&part).await;
                     return Err(DownloadError::Network("下载超时".to_string()));
                 }
             };
             if is_canceled.as_ref().map(|flag| flag()).unwrap_or(false) {
-                let _ = tokio::fs::remove_file(&part).await;
                 return Err(DownloadError::Canceled);
             }
             if let Err(error) = file.write_all(&chunk).await {
                 let _ = tokio::fs::remove_file(&part).await;
+                let _ = tokio::fs::remove_file(&marker).await;
                 return Err(DownloadError::Io(error.to_string()));
             }
             received += chunk.len() as u64;
@@ -327,6 +360,7 @@ impl DownloadClient {
             tokio::fs::remove_file(destination).await?;
         }
         tokio::fs::rename(&part, destination).await?;
+        let _ = tokio::fs::remove_file(&marker).await;
         Ok(destination.to_path_buf())
     }
 
@@ -335,15 +369,19 @@ impl DownloadClient {
         url: &str,
         timeout: Duration,
         head: bool,
+        range_from: Option<u64>,
     ) -> Result<reqwest::Response, DownloadError> {
         let mut certificate_error = None;
         for attempt in 0..2 {
             let client = self.client_for(url);
-            let request = if head {
+            let mut request = if head {
                 client.head(url)
             } else {
                 client.get(url)
             };
+            if let Some(offset) = range_from {
+                request = request.header(reqwest::header::RANGE, format!("bytes={offset}-"));
+            }
             match request.timeout(timeout).send().await {
                 Ok(response) => return Ok(response),
                 Err(error) => {
@@ -357,7 +395,8 @@ impl DownloadClient {
                             .ok()
                             .and_then(|parsed| parsed.host_str().map(str::to_string))
                             .unwrap_or_default();
-                        let detail = certificate_error.unwrap_or_else(|| "无法验证证书链".to_string());
+                        let detail =
+                            certificate_error.unwrap_or_else(|| "无法验证证书链".to_string());
                         return Err(DownloadError::Certificate(format!(
                             "与 {host} 建立 HTTPS 连接时证书校验失败（{detail}）。\
                              常见原因是代理、VPN 或安全软件扫描 HTTPS，请关闭后重试；\
@@ -417,6 +456,37 @@ fn strip_bom(value: &str) -> String {
     value.strip_prefix('\u{feff}').unwrap_or(value).to_string()
 }
 
+/// 已有 `.part` 且记录了同一下载地址时，返回已下载字节数；否则清理残留。
+async fn resume_offset(part: &Path, marker: &Path, url: &str) -> u64 {
+    if !part.exists() {
+        let _ = tokio::fs::remove_file(marker).await;
+        return 0;
+    }
+    let same_source = tokio::fs::read_to_string(marker)
+        .await
+        .map(|value| value.trim() == url)
+        .unwrap_or(false);
+    if same_source {
+        return tokio::fs::metadata(part)
+            .await
+            .map(|metadata| metadata.len())
+            .unwrap_or(0);
+    }
+    let _ = tokio::fs::remove_file(part).await;
+    let _ = tokio::fs::remove_file(marker).await;
+    0
+}
+
+/// 解析 `Content-Range: bytes 0-99/1234` 中的总长度。
+fn content_range_total(response: &reqwest::Response) -> Option<u64> {
+    let value = response
+        .headers()
+        .get(reqwest::header::CONTENT_RANGE)?
+        .to_str()
+        .ok()?;
+    value.rsplit('/').next()?.trim().parse().ok()
+}
+
 /// 依据文件名推断本地缓存路径。
 pub fn default_destination(url: &str, directory: &Path) -> PathBuf {
     let name = reqwest::Url::parse(url)
@@ -424,10 +494,45 @@ pub fn default_destination(url: &str, directory: &Path) -> PathBuf {
         .and_then(|parsed| {
             parsed
                 .path_segments()
-                .and_then(|segments| segments.filter(|item| !item.is_empty()).next_back())
+                .and_then(|segments| segments.rev().find(|item| !item.is_empty()))
                 .map(str::to_string)
         })
         .filter(|item| !item.is_empty())
         .unwrap_or_else(|| "download.bin".to_string());
     directory.join(name)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn resumes_only_same_source() {
+        let directory = std::env::temp_dir().join(format!("dtc-resume-{}", std::process::id()));
+        tokio::fs::create_dir_all(&directory)
+            .await
+            .expect("创建目录失败");
+        let part = directory.join("demo.zip.part");
+        let marker = directory.join("demo.zip.part.url");
+
+        tokio::fs::write(&part, vec![0_u8; 5])
+            .await
+            .expect("写入临时文件失败");
+        tokio::fs::write(&marker, "https://a.example/demo.zip")
+            .await
+            .expect("写入来源标记失败");
+        assert_eq!(
+            resume_offset(&part, &marker, "https://a.example/demo.zip").await,
+            5
+        );
+        // 地址变化时丢弃旧断点，避免把不同文件拼接到一起。
+        assert_eq!(
+            resume_offset(&part, &marker, "https://b.example/demo.zip").await,
+            0
+        );
+        assert!(!part.exists());
+        assert!(!marker.exists());
+
+        let _ = tokio::fs::remove_dir_all(&directory).await;
+    }
 }

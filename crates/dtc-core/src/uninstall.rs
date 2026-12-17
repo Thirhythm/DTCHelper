@@ -42,9 +42,9 @@ impl UninstallService {
     ) -> Result<(), TaskError> {
         let tool = request.tool;
         let scope = request.scope;
-        let action = tool
-            .install_for(scope)
-            .ok_or_else(|| TaskError::failed(format!("{} 未配置{}安装方式", tool.name, scope.label())))?;
+        let action = tool.install_for(scope).ok_or_else(|| {
+            TaskError::failed(format!("{} 未配置{}安装方式", tool.name, scope.label()))
+        })?;
 
         context.log(format!("开始卸载 {}（{}）", tool.name, scope.label()));
         context.progress(Some(0.05), Some("清理安装文件"));
@@ -121,9 +121,8 @@ fn remove_portable(tool: &ToolDefinition, context: &TaskContext) -> Result<(), T
         remove_path(&current)?;
     }
     if base.exists() {
-        std::fs::remove_dir_all(&base).map_err(|error| {
-            TaskError::failed(format!("删除安装目录失败：{error}"))
-        })?;
+        std::fs::remove_dir_all(&base)
+            .map_err(|error| TaskError::failed(format!("删除安装目录失败：{error}")))?;
         context.success(format!("已删除安装目录 {}", base.display()));
     } else {
         context.log(format!("未找到安装目录 {}", base.display()));
@@ -151,14 +150,21 @@ async fn run_custom_uninstall(
     let Some(spec) = tool.uninstall.as_ref() else {
         return Ok(());
     };
-    let Some(script) = spec.script.as_deref().filter(|item| !item.trim().is_empty()) else {
+    let Some(script) = spec
+        .script
+        .as_deref()
+        .filter(|item| !item.trim().is_empty())
+    else {
         return Ok(());
     };
 
     let mut variables = tool.builtin_variables();
     variables.push((
         "toolDir".to_string(),
-        DataPaths::toolchains_dir().join(&tool.id).display().to_string(),
+        DataPaths::toolchains_dir()
+            .join(&tool.id)
+            .display()
+            .to_string(),
     ));
     variables.push((
         "installDir".to_string(),
@@ -207,9 +213,12 @@ async fn run_registered_uninstaller(
         .quiet_uninstall_string
         .clone()
         .filter(|item| !item.trim().is_empty());
-    let command_text = quiet.clone().unwrap_or_else(|| entry.uninstall_string.clone());
-    let mut command = parse_command(&command_text)
-        .ok_or_else(|| TaskError::failed(format!("无法解析卸载命令：{}", entry.uninstall_string)))?;
+    let command_text = quiet
+        .clone()
+        .unwrap_or_else(|| entry.uninstall_string.clone());
+    let mut command = parse_command(&command_text).ok_or_else(|| {
+        TaskError::failed(format!("无法解析卸载命令：{}", entry.uninstall_string))
+    })?;
 
     context.log(format!("卸载项：{}", entry.display_name));
     if quiet.is_none() {
@@ -349,7 +358,11 @@ async fn pick_entry(
     let detected = ToolDetector::detect(request.tool).await;
     if let Some(executable) = detected.executable_path.map(|item| item.to_lowercase()) {
         for entry in &entries {
-            if let Some(location) = entry.install_location.as_ref().map(|item| item.to_lowercase()) {
+            if let Some(location) = entry
+                .install_location
+                .as_ref()
+                .map(|item| item.to_lowercase())
+            {
                 if !location.is_empty() && executable.starts_with(&location) {
                     return Ok(UninstallEntry {
                         display_name: entry.display_name.clone(),
@@ -409,7 +422,10 @@ async fn remove_managed_install(
 
     if request.scope == InstallScope::User {
         let cargo_bin = path_utils::expand_environment(
-            action.path.as_deref().unwrap_or(r"%USERPROFILE%\.cargo\bin"),
+            action
+                .path
+                .as_deref()
+                .unwrap_or(r"%USERPROFILE%\.cargo\bin"),
         );
         let rustup = Path::new(&cargo_bin).join("rustup.exe");
         if rustup.is_file() {
@@ -432,7 +448,10 @@ async fn remove_managed_install(
     }
 
     let base = path_utils::expand_environment(
-        action.base_dir.as_deref().unwrap_or(r"%ProgramData%\DTCHelper\rust"),
+        action
+            .base_dir
+            .as_deref()
+            .unwrap_or(r"%ProgramData%\DTCHelper\rust"),
     );
     let script = format!(
         "$ErrorActionPreference = 'Stop'\n\
@@ -481,7 +500,12 @@ async fn clean_user_environment(
     if request.scope == InstallScope::User {
         match action.mode {
             InstallMode::Portable => {
-                prefixes.push(DataPaths::toolchains_dir().join(&tool.id).display().to_string());
+                prefixes.push(
+                    DataPaths::toolchains_dir()
+                        .join(&tool.id)
+                        .display()
+                        .to_string(),
+                );
             }
             InstallMode::Manager => {
                 // npm 全局目录为多个 CLI 共用，卸载时保留 PATH 条目。
@@ -493,8 +517,12 @@ async fn clean_user_environment(
             }
             InstallMode::Installer => {
                 if has_script(tool) {
-                    prefixes
-                        .push(DataPaths::toolchains_dir().join(&tool.id).display().to_string());
+                    prefixes.push(
+                        DataPaths::toolchains_dir()
+                            .join(&tool.id)
+                            .display()
+                            .to_string(),
+                    );
                 }
             }
         }
@@ -547,10 +575,7 @@ async fn clean_user_environment(
             }
             for mirror in &tool.mirrors {
                 let mut variables = tool.builtin_variables();
-                variables.push((
-                    "mirror".to_string(),
-                    path_utils::trim_url(&mirror.base_url),
-                ));
+                variables.push(("mirror".to_string(), path_utils::trim_url(&mirror.base_url)));
                 if let Ok(rendered) = render_template(template, &variables) {
                     let rendered = rendered.trim().to_string();
                     if !values.contains(&rendered) {

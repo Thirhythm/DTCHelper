@@ -1,0 +1,449 @@
+﻿//! 安装向导对话框：安装配置、镜像配置与扩展选项三步。
+
+import { Button, CheckBox, ComboBox, LineEdit, ProgressIndicator, ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { IconButton, PrimaryButton, RadioItem, StepDot } from "widgets.slint";
+import { DependencyRow } from "models.slint";
+
+export component InstallDialog inherits Rectangle {
+    in property <string> dialog-tool-name;
+    in property <int> dialog-step;
+    in property <[string]> dialog-step-labels;
+
+    in property <bool> dialog-show-scope;
+    in property <[string]> dialog-scope-labels;
+    in property <int> dialog-scope-index;
+
+    in property <bool> dialog-allow-version;
+    in property <[string]> dialog-version-labels;
+    in-out property <int> dialog-version-index;
+    in property <bool> dialog-versions-loading;
+    in property <string> dialog-version-error;
+    in property <string> dialog-version-count;
+    in property <bool> dialog-desktop-visible;
+    in-out property <bool> dialog-desktop-checked;
+
+    in property <bool> dialog-show-mirror;
+    in property <[string]> dialog-mirror-labels;
+    in-out property <int> dialog-mirror-index;
+    in property <bool> dialog-custom-visible;
+    in-out property <string> dialog-custom-url;
+    in property <string> dialog-custom-error;
+
+    in property <bool> dialog-package-visible;
+    in property <[string]> dialog-package-labels;
+    in-out property <int> dialog-package-index;
+
+    in property <[DependencyRow]> dialog-dependencies;
+    in property <[string]> dialog-addon-labels;
+    in property <[bool]> dialog-addon-checked;
+
+    in property <bool> dialog-editor-visible;
+    in property <[string]> dialog-editor-labels;
+    in-out property <int> dialog-editor-index;
+    in property <string> dialog-editor-warning;
+    in property <string> dialog-editor-extension-title;
+    in property <[string]> dialog-editor-extension-labels;
+    in property <[bool]> dialog-editor-extension-checked;
+    in property <string> dialog-extension-title;
+    in property <[string]> dialog-extension-labels;
+    in property <[bool]> dialog-extension-checked;
+
+    callback dialog-cancel();
+    callback dialog-previous();
+    callback dialog-next();
+    callback dialog-confirm();
+    callback dialog-select-scope(int);
+    callback dialog-select-version(string);
+    callback dialog-reload-versions();
+    callback dialog-select-mirror(string);
+    callback dialog-select-package(string);
+    callback dialog-custom-url-edited(string);
+    callback dialog-toggle-dependency(int, bool);
+    callback dialog-select-dependency-version(int, string);
+    callback dialog-toggle-dependency-extension(int, int, bool);
+    callback dialog-toggle-addon(int, bool);
+    callback dialog-select-editor(string);
+    callback dialog-toggle-editor-extension(int, bool);
+    callback dialog-toggle-extension(int, bool);
+
+    background: #00000055;
+
+        VerticalLayout {
+            x: 0;
+            y: 0;
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: Math.max(380px, Math.min(520px, root.width - 60px));
+                    height: Math.max(400px, Math.min(540px, root.height - 60px));
+                    background: Theme.surface-color;
+                    border-width: 1px;
+                    border-color: Theme.border-color;
+                    border-radius: 10px;
+
+                    VerticalLayout {
+                        padding: 18px;
+                        spacing: 12px;
+
+                        Text {
+                            text: "安装 " + root.dialog-tool-name;
+                            color: Theme.text-color;
+                            font-size: 16px;
+                            font-weight: 600;
+                            vertical-stretch: 0;
+                        }
+
+                        // 步骤指示
+                        HorizontalLayout {
+                            height: 24px;
+                            vertical-stretch: 0;
+                            spacing: 6px;
+
+                            for label[index] in root.dialog-step-labels : HorizontalLayout {
+                                spacing: 6px;
+                                if index > 0 : Rectangle {
+                                    height: 1px;
+                                    horizontal-stretch: 1;
+                                    vertical-stretch: 0;
+                                    cross-axis-self-alignment: center;
+                                    background: index <= root.dialog-step ? Theme.accent-color : Theme.border-color;
+                                }
+                                StepDot {
+                                    index: index;
+                                    active: index == root.dialog-step;
+                                    done: index < root.dialog-step;
+                                    cross-axis-self-alignment: center;
+                                }
+                                Text {
+                                    text: label;
+                                    color: index == root.dialog-step ? Theme.text-color : Theme.muted-color;
+                                    font-size: 12px;
+                                    font-weight: index == root.dialog-step ? 600 : 400;
+                                    vertical-alignment: center;
+                                    horizontal-stretch: 0;
+                                }
+                            }
+                            Rectangle { }
+                        }
+
+                        // 步骤内容
+                        ScrollView {
+                            // 内容高度取自然高度：否则内容会被拉到视口高度，
+                            // 剩余空间被均分到每个子项（标签与控件间出现大缝、下拉框被撑高）。
+                            content-height: content.preferred-height;
+                            content := VerticalLayout {
+                                width: parent.width;
+                                alignment: start;
+                                spacing: 10px;
+
+                                // 第一步：安装配置
+                                if root.dialog-step == 0 : VerticalLayout {
+                                    spacing: 8px;
+
+                                    if root.dialog-show-scope : Text {
+                                        text: "安装方式";
+                                        color: Theme.muted-color;
+                                        font-size: 12px;
+                                        vertical-stretch: 0;
+                                    }
+                                    if root.dialog-show-scope : VerticalLayout {
+                                        spacing: 2px;
+                                        for label[index] in root.dialog-scope-labels : RadioItem {
+                                            text: label;
+                                            selected: root.dialog-scope-index == index;
+                                            picked => {
+                                                root.dialog-select-scope(index);
+                                            }
+                                        }
+                                    }
+
+                                    HorizontalLayout {
+                                        height: 24px;
+                                        vertical-stretch: 0;
+                                        spacing: 8px;
+
+                                        Text {
+                                            text: "版本";
+                                            color: Theme.muted-color;
+                                            font-size: 12px;
+                                            vertical-alignment: center;
+                                            horizontal-stretch: 0;
+                                        }
+                                        if !root.dialog-allow-version : Text {
+                                            text: "最新稳定版";
+                                            color: Theme.text-color;
+                                            font-size: 13px;
+                                            vertical-alignment: center;
+                                        }
+                                        if root.dialog-allow-version && root.dialog-versions-loading : ProgressIndicator {
+                                            width: 14px;
+                                            height: 14px;
+                                            horizontal-stretch: 0;
+                                            vertical-stretch: 0;
+                                            indeterminate: true;
+                                        }
+                                        Rectangle { }
+                                        if root.dialog-allow-version : IconButton {
+                                            kind: 2;
+                                            enabled: !root.dialog-versions-loading;
+                                            clicked => {
+                                                root.dialog-reload-versions();
+                                            }
+                                        }
+                                    }
+
+                                    if root.dialog-allow-version : ComboBox {
+                                        model: root.dialog-version-labels;
+                                        current-index <=> root.dialog-version-index;
+                                        selected(value) => {
+                                            root.dialog-select-version(value);
+                                        }
+                                    }
+                                    if root.dialog-allow-version && root.dialog-version-error != "" : Text {
+                                        text: root.dialog-version-error;
+                                        color: Theme.warning-color;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                        vertical-stretch: 0;
+                                    }
+                                    if root.dialog-allow-version && root.dialog-version-error == "" && !root.dialog-versions-loading : Text {
+                                        text: root.dialog-version-count;
+                                        color: Theme.muted-color;
+                                        font-size: 12px;
+                                        vertical-stretch: 0;
+                                    }
+
+                                    if root.dialog-desktop-visible : CheckBox {
+                                        text: "创建桌面快捷方式";
+                                        checked: root.dialog-desktop-checked;
+                                        toggled => {
+                                            root.dialog-desktop-checked = self.checked;
+                                        }
+                                    }
+                                }
+
+                                // 第二步：镜像配置
+                                if root.dialog-step == 1 : VerticalLayout {
+                                    spacing: 8px;
+
+                                    if root.dialog-show-mirror : Text {
+                                        text: "下载源";
+                                        color: Theme.muted-color;
+                                        font-size: 12px;
+                                        vertical-stretch: 0;
+                                    }
+                                    if root.dialog-show-mirror : ComboBox {
+                                        model: root.dialog-mirror-labels;
+                                        current-index <=> root.dialog-mirror-index;
+                                        selected(value) => {
+                                            root.dialog-select-mirror(value);
+                                        }
+                                    }
+                                    if root.dialog-custom-visible : LineEdit {
+                                        text <=> root.dialog-custom-url;
+                                        placeholder-text: "https://mirror.example.com/";
+                                        edited(value) => {
+                                            root.dialog-custom-url-edited(value);
+                                        }
+                                    }
+                                    if root.dialog-custom-visible && root.dialog-custom-error != "" : Text {
+                                        text: root.dialog-custom-error;
+                                        color: Theme.danger-color;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                        vertical-stretch: 0;
+                                    }
+
+                                    if root.dialog-package-visible && root.dialog-show-mirror : Rectangle {
+                                        height: 6px;
+                                        vertical-stretch: 0;
+                                    }
+                                    if root.dialog-package-visible : Text {
+                                        text: "包管理器软件源";
+                                        color: Theme.muted-color;
+                                        font-size: 12px;
+                                        vertical-stretch: 0;
+                                    }
+                                    if root.dialog-package-visible : ComboBox {
+                                        model: root.dialog-package-labels;
+                                        current-index <=> root.dialog-package-index;
+                                        selected(value) => {
+                                            root.dialog-select-package(value);
+                                        }
+                                    }
+                                }
+
+                                // 第三步：扩展选项
+                                if root.dialog-step == 2 : VerticalLayout {
+                                    spacing: 6px;
+
+                                    for row in root.dialog-dependencies : Rectangle {
+                                        height: row.kind == 0 || row.kind == 5 ? 28px : row.kind == 2 ? 34px : row.kind == 3 ? 18px : 22px;
+                                        background: transparent;
+
+                                        HorizontalLayout {
+                                            padding-left: row.kind == 0 ? 0px : 28px;
+                                            spacing: 8px;
+
+                                            if row.kind == 0 : CheckBox {
+                                                text: "同时安装 " + row.label;
+                                                checked: row.checked;
+                                                toggled => {
+                                                    root.dialog-toggle-dependency(row.dep-index, self.checked);
+                                                }
+                                            }
+                                            if row.kind == 1 : Text {
+                                                text: row.label;
+                                                color: Theme.muted-color;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 0;
+                                            }
+                                            if row.kind == 1 && row.loading : ProgressIndicator {
+                                                width: 12px;
+                                                height: 12px;
+                                                horizontal-stretch: 0;
+                                                vertical-stretch: 0;
+                                                cross-axis-self-alignment: center;
+                                                indeterminate: true;
+                                            }
+                                            if row.kind == 2 : ComboBox {
+                                                model: row.version-labels;
+                                                current-index: row.version-index;
+                                                horizontal-stretch: 1;
+                                                selected(value) => {
+                                                    root.dialog-select-dependency-version(row.dep-index, value);
+                                                }
+                                            }
+                                            if row.kind == 3 : Text {
+                                                text: row.label;
+                                                color: Theme.warning-color;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                            }
+                                            if row.kind == 4 : Text {
+                                                text: row.label;
+                                                color: Theme.muted-color;
+                                                font-size: 12px;
+                                                vertical-alignment: center;
+                                                horizontal-stretch: 0;
+                                            }
+                                            if row.kind == 5 : CheckBox {
+                                                text: row.label;
+                                                checked: row.checked;
+                                                toggled => {
+                                                    root.dialog-toggle-dependency-extension(row.dep-index, row.ext-index, self.checked);
+                                                }
+                                            }
+                                            Rectangle { }
+                                        }
+                                    }
+
+                                    if root.dialog-addon-labels.length > 0 : Text {
+                                        text: "可选组件";
+                                        color: Theme.muted-color;
+                                        font-size: 12px;
+                                        vertical-stretch: 0;
+                                    }
+                                    for label[index] in root.dialog-addon-labels : CheckBox {
+                                        text: label;
+                                        checked: root.dialog-addon-checked[index];
+                                        toggled => {
+                                            root.dialog-toggle-addon(index, self.checked);
+                                        }
+                                    }
+
+                                    if root.dialog-editor-visible : Text {
+                                        text: "编辑器";
+                                        color: Theme.muted-color;
+                                        font-size: 12px;
+                                        vertical-stretch: 0;
+                                    }
+                                    if root.dialog-editor-visible : ComboBox {
+                                        model: root.dialog-editor-labels;
+                                        current-index <=> root.dialog-editor-index;
+                                        selected(value) => {
+                                            root.dialog-select-editor(value);
+                                        }
+                                    }
+                                    if root.dialog-editor-visible && root.dialog-editor-warning != "" : Text {
+                                        text: root.dialog-editor-warning;
+                                        color: Theme.warning-color;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                        vertical-stretch: 0;
+                                    }
+                                    if root.dialog-editor-visible && root.dialog-editor-extension-labels.length > 0 : Text {
+                                        text: root.dialog-editor-extension-title;
+                                        color: Theme.muted-color;
+                                        font-size: 12px;
+                                        vertical-stretch: 0;
+                                    }
+                                    if root.dialog-editor-visible : VerticalLayout {
+                                        spacing: 4px;
+                                        for label[index] in root.dialog-editor-extension-labels : CheckBox {
+                                            text: label;
+                                            checked: root.dialog-editor-extension-checked[index];
+                                            toggled => {
+                                                root.dialog-toggle-editor-extension(index, self.checked);
+                                            }
+                                        }
+                                    }
+
+                                    if root.dialog-extension-labels.length > 0 : Text {
+                                        text: root.dialog-extension-title;
+                                        color: Theme.muted-color;
+                                        font-size: 12px;
+                                        vertical-stretch: 0;
+                                    }
+                                    for label[index] in root.dialog-extension-labels : CheckBox {
+                                        text: label;
+                                        checked: root.dialog-extension-checked[index];
+                                        toggled => {
+                                            root.dialog-toggle-extension(index, self.checked);
+                                        }
+                                    }
+                                }
+
+                                Rectangle {
+                                    height: 4px;
+                                    vertical-stretch: 0;
+                                }
+                            }
+                        }
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            vertical-stretch: 0;
+                            Button {
+                                text: "取消";
+                                clicked => {
+                                    root.dialog-cancel();
+                                }
+                            }
+                            Rectangle { }
+                            if root.dialog-step > 0 : Button {
+                                text: "上一步";
+                                clicked => {
+                                    root.dialog-previous();
+                                }
+                            }
+                            PrimaryButton {
+                                text: root.dialog-step == root.dialog-step-labels.length - 1 ? "开始安装" : "下一步";
+                                clicked => {
+                                    if root.dialog-step == root.dialog-step-labels.length - 1 {
+                                        root.dialog-confirm();
+                                    } else {
+                                        root.dialog-next();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+}
+

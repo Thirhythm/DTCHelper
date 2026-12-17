@@ -19,7 +19,11 @@ fn registry() -> ToolRegistry {
 #[test]
 fn requires_reference_existing_tools() {
     let registry = registry();
-    let ids: HashSet<&str> = registry.tools().iter().map(|tool| tool.id.as_str()).collect();
+    let ids: HashSet<&str> = registry
+        .tools()
+        .iter()
+        .map(|tool| tool.id.as_str())
+        .collect();
     let mut checked = 0;
     for tool in registry.tools() {
         for id in &tool.requires {
@@ -37,7 +41,11 @@ fn requires_reference_existing_tools() {
 #[test]
 fn extension_languages_reference_existing_tools() {
     let registry = registry();
-    let ids: HashSet<&str> = registry.tools().iter().map(|tool| tool.id.as_str()).collect();
+    let ids: HashSet<&str> = registry
+        .tools()
+        .iter()
+        .map(|tool| tool.id.as_str())
+        .collect();
     for tool in registry.tools() {
         for extension in &tool.extensions {
             for id in &extension.languages {
@@ -83,7 +91,9 @@ fn editor_only_offers_language_packs() {
 
     let linked = vscode.editor_extensions_for("python");
     assert!(
-        linked.iter().any(|extension| extension.id == "ms-python.python"),
+        linked
+            .iter()
+            .any(|extension| extension.id == "ms-python.python"),
         "VS Code 应为 Python 提供语言扩展"
     );
     assert!(
@@ -99,15 +109,10 @@ fn editor_candidates_cover_common_languages() {
         let candidates: Vec<&str> = registry
             .tools()
             .iter()
-            .filter(|tool| {
-                tool.is_editor() && !tool.editor_extensions_for(tool_id).is_empty()
-            })
+            .filter(|tool| tool.is_editor() && !tool.editor_extensions_for(tool_id).is_empty())
             .map(|tool| tool.id.as_str())
             .collect();
-        assert!(
-            !candidates.is_empty(),
-            "{tool_id} 至少应有一个可选编辑器"
-        );
+        assert!(!candidates.is_empty(), "{tool_id} 至少应有一个可选编辑器");
     }
 }
 
@@ -127,10 +132,7 @@ fn every_scope_has_artifact_or_version_list() {
             }
             let mirror = tool.default_mirror();
             let has_template = tool.artifact_for(scope).is_some()
-                || mirror
-                    .artifacts
-                    .iter()
-                    .any(|(item, _)| *item == scope);
+                || mirror.artifacts.iter().any(|(item, _)| *item == scope);
             if has_template {
                 let version = tool.fallback_version().unwrap_or("0.0.0");
                 InstallService::plan(tool, scope, &mirror.id, version).unwrap_or_else(|error| {

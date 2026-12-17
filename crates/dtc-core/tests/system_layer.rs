@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dtc_core::win::download::SystemProxy;
-use dtc_core::win::{archive, junction, path_utils};
+use dtc_core::win::{archive, hash, junction, path_utils};
 
 fn temp_dir(name: &str) -> PathBuf {
     let stamp = SystemTime::now()
@@ -31,7 +31,10 @@ fn normalizes_and_compares_paths() {
     assert!(path_utils::equals(r"C:\Tools\Demo", "c:/tools/demo"));
     assert!(!path_utils::equals(r"C:\Tools", r"C:\Tools2"));
 
-    assert!(path_utils::is_inside(r"C:\Tools\demo\bin", r"C:\Tools\demo"));
+    assert!(path_utils::is_inside(
+        r"C:\Tools\demo\bin",
+        r"C:\Tools\demo"
+    ));
     assert!(path_utils::is_inside(r"C:\Tools\demo", r"C:\Tools\demo"));
     assert!(!path_utils::is_inside(r"C:\Tools\demo2", r"C:\Tools\demo"));
 }
@@ -41,7 +44,10 @@ fn splits_path_and_trims_url() {
     let entries = path_utils::split_path("C:\\a;; C:\\b ;");
     assert_eq!(entries, vec!["C:\\a".to_string(), "C:\\b".to_string()]);
     assert!(path_utils::split_path("   ").is_empty());
-    assert_eq!(path_utils::trim_url(" https://example.com/demo// "), "https://example.com/demo");
+    assert_eq!(
+        path_utils::trim_url(" https://example.com/demo// "),
+        "https://example.com/demo"
+    );
 }
 
 #[test]
@@ -101,12 +107,66 @@ fn archive_roundtrip_single_root() {
     archive::create_zip(&zip_path, &entries).expect("生成压缩包失败");
     let extracted = archive::extract(&zip_path, &base.join("out")).expect("解压失败");
 
-    assert!(extracted.ends_with("demo"), "应返回单根目录：{}", extracted.display());
+    assert!(
+        extracted.ends_with("demo"),
+        "应返回单根目录：{}",
+        extracted.display()
+    );
     assert_eq!(
         fs::read_to_string(extracted.join("readme.txt")).unwrap_or_default(),
         "第一行\n第二行\n"
     );
     assert!(extracted.join("bin").join("demo.exe").exists());
+
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn finds_sha256_in_checksum_files() {
+    let first = "a".repeat(64);
+    let second = "b".repeat(64);
+    let text = format!(
+        "# SHASUMS256\n{first}  node-v22.11.0-win-x64.zip\n{second} *node-v22.11.0-x64.msi\n"
+    );
+
+    assert_eq!(
+        hash::find_sha256(&text, "node-v22.11.0-win-x64.zip"),
+        Some(first.clone())
+    );
+    // 传入完整路径时按文件名匹配。
+    assert_eq!(
+        hash::find_sha256(&text, r"C:\Downloads\node-v22.11.0-x64.msi"),
+        Some(second.clone())
+    );
+    assert_eq!(hash::find_sha256(&text, "missing.zip"), None);
+
+    let bsd = format!("SHA256 (demo.zip) = {first}");
+    assert_eq!(hash::find_sha256(&bsd, "demo.zip"), Some(first.clone()));
+
+    let single = format!("{second}\n");
+    assert_eq!(hash::find_sha256(&single, "anything.zip"), Some(second));
+
+    assert!(hash::is_sha256(&"c".repeat(64)));
+    assert!(!hash::is_sha256(&"c".repeat(63)));
+}
+
+#[test]
+fn computes_file_sha256() {
+    let base = temp_dir("sha256");
+    let file = base.join("demo.txt");
+    fs::write(&file, b"abc").expect("写入测试文件失败");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("创建测试运行时失败");
+    let digest = runtime
+        .block_on(hash::sha256_file(&file))
+        .expect("计算 SHA-256 失败");
+    assert_eq!(
+        digest,
+        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    );
 
     let _ = fs::remove_dir_all(&base);
 }
@@ -131,9 +191,12 @@ fn creates_and_removes_junction() {
     );
 
     let resolved = junction::read_target(&link).expect("解析联接失败");
+    // 联接目标可能被系统规范化（例如展开路径中的 `..`），两侧都取规范路径再比较。
+    let resolved = fs::canonicalize(&resolved).unwrap_or(resolved);
+    let expected = fs::canonicalize(&target).unwrap_or_else(|_| target.clone());
     assert!(path_utils::equals(
         &resolved.display().to_string(),
-        &target.display().to_string()
+        &expected.display().to_string()
     ));
 
     junction::remove(&link).expect("删除联接失败");

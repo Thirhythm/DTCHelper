@@ -131,9 +131,7 @@ impl<'a> VersionResolver<'a> {
             }
         }
 
-        collected.sort_by(|left, right| {
-            compare_versions(&right.version, &left.version).cmp(&0)
-        });
+        collected.sort_by(|left, right| compare_versions(&right.version, &left.version).cmp(&0));
         collected
     }
 
@@ -192,7 +190,10 @@ impl<'a> VersionResolver<'a> {
     ) -> Vec<VersionEntry> {
         match source.kind {
             SourceType::Json => self.collect_json(source, mirror_base_url, variables).await,
-            SourceType::Listing => self.collect_listing(source, mirror_base_url, variables).await,
+            SourceType::Listing => {
+                self.collect_listing(source, mirror_base_url, variables)
+                    .await
+            }
             SourceType::TextRegex => self.collect_text(source, mirror_base_url, variables).await,
             SourceType::GithubRelease => {
                 self.collect_github_releases(source, mirror_base_url, variables)
@@ -224,7 +225,10 @@ impl<'a> VersionResolver<'a> {
     ) -> Result<Option<ResolvedVersion>, String> {
         match source.kind {
             SourceType::Json => self.resolve_json(source, mirror_base_url, variables).await,
-            SourceType::Listing => self.resolve_listing(source, mirror_base_url, variables).await,
+            SourceType::Listing => {
+                self.resolve_listing(source, mirror_base_url, variables)
+                    .await
+            }
             SourceType::TextRegex => self.resolve_text(source, mirror_base_url, variables).await,
             SourceType::GithubRelease => {
                 self.resolve_github_release(source, mirror_base_url, variables)
@@ -270,8 +274,7 @@ impl<'a> VersionResolver<'a> {
                 .into_iter()
                 .filter(|item| matches_filters(item, &source.filters))
                 .filter(|item| {
-                    source.download_field.is_none()
-                        || download_field(item, source).is_some()
+                    source.download_field.is_none() || download_field(item, source).is_some()
                 })
                 .collect();
             if filtered.is_empty() {
@@ -502,10 +505,7 @@ impl<'a> VersionResolver<'a> {
                 return Ok(None);
             };
             for asset in assets {
-                let name = asset
-                    .get("name")
-                    .map(value_to_string)
-                    .unwrap_or_default();
+                let name = asset.get("name").map(value_to_string).unwrap_or_default();
                 let Some(version) = first_capture(&asset_regex, &name) else {
                     continue;
                 };
@@ -680,15 +680,10 @@ impl<'a> VersionResolver<'a> {
                 continue;
             }
             for (version, matched) in versions {
-                let download_url = template_download_url(
-                    source,
-                    mirror_base_url,
-                    variables,
-                    &version,
-                    &matched,
-                )
-                .ok()
-                .flatten();
+                let download_url =
+                    template_download_url(source, mirror_base_url, variables, &version, &matched)
+                        .ok()
+                        .flatten();
                 entries.push(VersionEntry {
                     version,
                     download_url,
@@ -749,10 +744,7 @@ impl<'a> VersionResolver<'a> {
                             continue;
                         };
                         for asset in assets {
-                            let name = asset
-                                .get("name")
-                                .map(value_to_string)
-                                .unwrap_or_default();
+                            let name = asset.get("name").map(value_to_string).unwrap_or_default();
                             let Some(version) = first_capture(&asset_regex, &name) else {
                                 continue;
                             };
@@ -886,7 +878,11 @@ fn capture_value(captures: &regex::Captures<'_>) -> String {
     } else {
         captures.get(0)
     };
-    value.map(|item| item.as_str()).unwrap_or_default().trim().to_string()
+    value
+        .map(|item| item.as_str())
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 fn first_capture(regex: &regex::Regex, text: &str) -> Option<String> {
@@ -1042,10 +1038,16 @@ fn select_item<'a>(items: &[&'a Value], source: &VersionSource) -> Option<&'a Va
 }
 
 fn download_field(item: &Value, source: &VersionSource) -> Option<String> {
-    let field = source.download_field.as_deref().filter(|item| !item.is_empty())?;
+    let field = source
+        .download_field
+        .as_deref()
+        .filter(|item| !item.is_empty())?;
     let value = json_path(item, field)?;
     if let Value::Array(entries) = value {
-        let pattern = source.download_match.as_deref().filter(|item| !item.is_empty())?;
+        let pattern = source
+            .download_match
+            .as_deref()
+            .filter(|item| !item.is_empty())?;
         let regex = build_regex(pattern).ok()?;
         for entry in entries {
             let candidates: Vec<String> = match entry {
@@ -1067,12 +1069,20 @@ fn download_field(item: &Value, source: &VersionSource) -> Option<String> {
 
 fn strip_value(value: String, source: &VersionSource) -> String {
     let mut result = value;
-    if let Some(prefix) = source.strip_prefix.as_deref().filter(|item| !item.is_empty()) {
+    if let Some(prefix) = source
+        .strip_prefix
+        .as_deref()
+        .filter(|item| !item.is_empty())
+    {
         if let Some(rest) = result.strip_prefix(prefix) {
             result = rest.to_string();
         }
     }
-    if let Some(suffix) = source.strip_suffix.as_deref().filter(|item| !item.is_empty()) {
+    if let Some(suffix) = source
+        .strip_suffix
+        .as_deref()
+        .filter(|item| !item.is_empty())
+    {
         if let Some(rest) = result.strip_suffix(suffix) {
             result = rest.to_string();
         }
@@ -1087,7 +1097,11 @@ fn template_download_url(
     version: &str,
     matched: &str,
 ) -> Result<Option<String>, String> {
-    let Some(template) = source.download_url.as_deref().filter(|item| !item.is_empty()) else {
+    let Some(template) = source
+        .download_url
+        .as_deref()
+        .filter(|item| !item.is_empty())
+    else {
         return Ok(None);
     };
     let url = render(

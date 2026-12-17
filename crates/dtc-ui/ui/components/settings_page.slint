@@ -1,0 +1,253 @@
+﻿//! 设置页：工具链配置、下载缓存与本地目录入口。
+
+import { Button, CheckBox, ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { PathRow, Section } from "widgets.slint";
+import { HealthRow } from "models.slint";
+
+// 单条体检结果：级别色点 + 标题/详情 + 修复按钮。
+component HealthItem inherits HorizontalLayout {
+    in property <int> level: 1;
+    in property <string> title;
+    in property <string> detail;
+    in property <string> action;
+    in property <bool> fixable: false;
+    callback act();
+
+    spacing: 8px;
+    padding-left: 2px;
+    padding-right: 2px;
+    padding-top: 2px;
+    padding-bottom: 2px;
+
+    Rectangle {
+        width: 8px;
+        height: 8px;
+        border-radius: 4px;
+        horizontal-stretch: 0;
+        vertical-stretch: 0;
+        cross-axis-self-alignment: center;
+        background: root.level == 2 ? Theme.danger-color : Theme.warning-color;
+    }
+
+    VerticalLayout {
+        spacing: 1px;
+        Text {
+            text: root.title;
+            color: Theme.text-color;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+        Text {
+            text: root.detail;
+            color: Theme.muted-color;
+            font-size: 12px;
+            wrap: word-wrap;
+        }
+    }
+
+    Rectangle { }
+
+    if root.fixable : Button {
+        text: root.action;
+        clicked => {
+            root.act();
+        }
+    }
+}
+
+export component SettingsPage inherits Rectangle {
+    in property <bool> auto-clear-cache;
+    in property <string> cache-text;
+    in property <string> root-path;
+    in property <string> config-path;
+    in property <string> flows-path;
+    in property <string> downloads-path;
+    in property <string> logs-path;
+    in property <string> toolchains-path;
+    in property <[HealthRow]> health-rows: [];
+    in property <string> health-summary: "";
+    in property <string> health-notice: "";
+    in property <bool> health-running: false;
+
+    callback reload();
+    callback clear-cache();
+    callback set-auto-clear(bool);
+    callback open-path(string);
+    callback health-check();
+    callback health-fix(int);
+
+                ScrollView {
+                    width: parent.width;
+                    height: parent.height;
+
+                    VerticalLayout {
+                        padding: 24px;
+                        spacing: 12px;
+
+                        Text {
+                            text: "设置";
+                            color: Theme.text-color;
+                            font-size: 20px;
+                            font-weight: 600;
+                            vertical-stretch: 0;
+                        }
+
+                        Section {
+                            vertical-stretch: 0;
+                            title: "工具链配置";
+
+                            HorizontalLayout {
+                                height: 32px;
+                                vertical-stretch: 0;
+                                spacing: 8px;
+
+                                Button {
+                                    text: "重新加载配置";
+                                    clicked => {
+                                        root.reload();
+                                    }
+                                }
+                                Button {
+                                    text: "打开配置目录";
+                                    clicked => {
+                                        root.open-path(root.config-path);
+                                    }
+                                }
+                                Rectangle { }
+                            }
+                        }
+
+                        Section {
+                            vertical-stretch: 0;
+                            title: "下载缓存";
+
+                            HorizontalLayout {
+                                height: 32px;
+                                vertical-stretch: 0;
+                                spacing: 8px;
+
+                                Text {
+                                    text: root.cache-text;
+                                    color: Theme.muted-color;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle { }
+                                Button {
+                                    text: "清除缓存";
+                                    clicked => {
+                                        root.clear-cache();
+                                    }
+                                }
+                            }
+
+                            auto-check := CheckBox {
+                                text: "任务结束后自动清除缓存";
+                                checked: root.auto-clear-cache;
+                                toggled => {
+                                    root.set-auto-clear(auto-check.checked);
+                                }
+                            }
+                        }
+
+                        Section {
+                            vertical-stretch: 0;
+                            title: "环境体检";
+
+                            HorizontalLayout {
+                                height: 32px;
+                                vertical-stretch: 0;
+                                spacing: 8px;
+
+                                Text {
+                                    text: root.health-summary == "" ? "检查 PATH、版本目录、入口联接与环境变量" : root.health-summary;
+                                    color: Theme.muted-color;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle { }
+                                Button {
+                                    text: root.health-running ? "体检中…" : "开始体检";
+                                    enabled: !root.health-running;
+                                    clicked => {
+                                        root.health-check();
+                                    }
+                                }
+                            }
+
+                            if root.health-notice != "" : Text {
+                                text: root.health-notice;
+                                color: Theme.muted-color;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                            }
+
+                            for row[index] in root.health-rows : HealthItem {
+                                level: row.level;
+                                title: row.title;
+                                detail: row.detail;
+                                action: row.action;
+                                fixable: row.fixable;
+                                act => {
+                                    root.health-fix(index);
+                                }
+                            }
+                        }
+
+                        Section {
+                            vertical-stretch: 0;
+                            title: "本地目录";
+
+                            PathRow {
+                                label: "配置目录";
+                                path: root.root-path;
+                                open() => {
+                                    root.open-path(root.root-path);
+                                }
+                            }
+                            PathRow {
+                                label: "工具链配置";
+                                path: root.config-path;
+                                open() => {
+                                    root.open-path(root.config-path);
+                                }
+                            }
+                            PathRow {
+                                label: "流程目录";
+                                path: root.flows-path;
+                                open() => {
+                                    root.open-path(root.flows-path);
+                                }
+                            }
+                            PathRow {
+                                label: "下载缓存";
+                                path: root.downloads-path;
+                                open() => {
+                                    root.open-path(root.downloads-path);
+                                }
+                            }
+                            PathRow {
+                                label: "日志目录";
+                                path: root.logs-path;
+                                open() => {
+                                    root.open-path(root.logs-path);
+                                }
+                            }
+                            PathRow {
+                                label: "受管工具链";
+                                path: root.toolchains-path;
+                                open() => {
+                                    root.open-path(root.toolchains-path);
+                                }
+                            }
+                        }
+
+                        // 吸收窗口变高后的剩余空间，避免多余高度被摊到各卡片及其内部
+                        Rectangle {
+                            min-height: 8px;
+                            vertical-stretch: 1;
+                        }
+                    }
+                }
+}

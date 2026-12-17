@@ -1,0 +1,459 @@
+﻿//! 工具卡片列表与自定义流程面板。
+
+import { Button, ListView, ProgressIndicator } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { IconButton, PrimaryButton, StatusChip } from "widgets.slint";
+import { ChevronIcon, PackageIcon } from "icons.slint";
+import { FlowRow, FlowStepRow, ListRow, ToolRow } from "models.slint";
+
+export component ToolCard inherits Rectangle {
+    in property <ToolRow> tool;
+    callback install(string);
+    callback open-directory(string);
+    callback uninstall(string);
+    callback cancel-task(string);
+
+    background: Theme.surface-color;
+    border-width: 1px;
+    border-color: Theme.border-color;
+    border-radius: 8px;
+
+    VerticalLayout {
+        padding: 16px;
+        spacing: 0px;
+
+        HorizontalLayout {
+            height: 40px;
+            spacing: 12px;
+            vertical-stretch: 0;
+
+            Rectangle {
+                width: 40px;
+                height: 40px;
+                horizontal-stretch: 0;
+                border-radius: 10px;
+                background: Theme.dark ? #f2f4f8 : Theme.accent-soft;
+
+                if tool.has-icon : Image {
+                    width: 22px;
+                    height: 22px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                    source: tool.icon;
+                    image-fit: contain;
+                }
+                if !tool.has-icon : PackageIcon {
+                    width: 22px;
+                    height: 22px;
+                    x: (parent.width - self.width) / 2;
+                    y: (parent.height - self.height) / 2;
+                }
+            }
+
+            Text {
+                text: tool.name;
+                color: Theme.text-color;
+                font-size: 15px;
+                font-weight: 600;
+                overflow: elide;
+                vertical-alignment: center;
+            }
+
+            StatusChip { state: tool.state; }
+        }
+
+        Rectangle {
+            height: 14px;
+            vertical-stretch: 0;
+        }
+
+        if tool.checking : HorizontalLayout {
+            height: 16px;
+            spacing: 10px;
+            vertical-stretch: 0;
+            ProgressIndicator {
+                width: 16px;
+                height: 16px;
+                horizontal-stretch: 0;
+                vertical-stretch: 0;
+                indeterminate: true;
+            }
+            Text {
+                text: "检测中";
+                color: Theme.muted-color;
+                font-size: 12px;
+                vertical-alignment: center;
+            }
+        }
+
+        if !tool.checking && tool.installed : VerticalLayout {
+            spacing: 6px;
+            vertical-stretch: 0;
+
+            HorizontalLayout {
+                spacing: 8px;
+                if tool.version != "" : Text {
+                    text: "v" + tool.version;
+                    color: Theme.text-color;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                if tool.source != "" : Text {
+                    text: tool.source;
+                    color: Theme.muted-color;
+                    font-size: 12px;
+                    vertical-alignment: center;
+                }
+                Rectangle { }
+            }
+            Text {
+                text: tool.path;
+                color: Theme.muted-color;
+                font-size: 12px;
+                overflow: elide;
+            }
+        }
+
+        if !tool.checking && !tool.installed : Text {
+            text: tool.message == "" ? (tool.can-uninstall ? "未检测到本地安装" : "未检测到安装") : tool.message;
+            color: Theme.muted-color;
+            font-size: 13px;
+            wrap: word-wrap;
+        }
+
+        Rectangle { }
+
+        if tool.active : VerticalLayout {
+            spacing: 6px;
+            vertical-stretch: 0;
+            ProgressIndicator { progress: tool.progress; }
+            HorizontalLayout {
+                spacing: 8px;
+                Text {
+                    text: tool.task-message;
+                    color: Theme.muted-color;
+                    font-size: 12px;
+                    overflow: elide;
+                    vertical-alignment: center;
+                }
+                Rectangle { }
+                Button {
+                    text: "取消";
+                    clicked => {
+                        root.cancel-task(tool.id);
+                    }
+                }
+            }
+        }
+
+        if !tool.active : HorizontalLayout {
+            spacing: 8px;
+            vertical-stretch: 0;
+            PrimaryButton {
+                text: tool.installed ? (tool.outdated ? "升级" : "重新安装") : "安装";
+                enabled: !tool.checking;
+                clicked => {
+                    root.install(tool.id);
+                }
+            }
+            if tool.installed : IconButton {
+                kind: 0;
+                clicked => {
+                    root.open-directory(tool.id);
+                }
+            }
+            if tool.can-uninstall : IconButton {
+                kind: 1;
+                clicked => {
+                    root.uninstall(tool.id);
+                }
+            }
+            Rectangle { }
+        }
+    }
+}
+
+export component ToolList inherits ListView {
+    in property <[ListRow]> rows;
+    // 每行卡片列数，由窗口宽度决定
+    in property <int> columns: 2;
+    // 0 首页，1 工具链安装
+    in property <int> scope: 0;
+    in property <[FlowRow]> flows: [];
+    in property <string> selected-flow-id: "";
+    in property <string> selected-flow-name: "";
+    in property <string> flow-issues: "";
+    in property <[FlowStepRow]> flow-steps: [];
+    in property <bool> flow-runnable: false;
+    in property <bool> flow-deletable: false;
+    callback install(string);
+    callback open-directory(string);
+    callback uninstall(string);
+    callback cancel-task(string);
+    callback toggle-category(int, string);
+    callback toggle-flows();
+    callback select-flow(string);
+    callback run-flow();
+    callback import-flow();
+    callback delete-flow();
+    callback open-flows-dir();
+
+    for row in rows: Rectangle {
+        height: row.kind == 0 ? 34px : row.kind == 1 ? 206px : row.kind == 2 ? 46px : 400px;
+
+        if row.kind == 0 : Rectangle {
+            height: 34px;
+            border-radius: 4px;
+            background: header-touch.has-hover ? Theme.hover-color : transparent;
+
+            HorizontalLayout {
+                padding-left: 4px;
+                padding-right: 4px;
+                spacing: 8px;
+                vertical-stretch: 0;
+
+                ChevronIcon {
+                    expanded: row.expanded;
+                    cross-axis-self-alignment: center;
+                }
+                Text {
+                    text: row.title;
+                    color: Theme.muted-color;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                    horizontal-stretch: 0;
+                }
+                Rectangle { }
+            }
+
+            header-touch := TouchArea {
+                clicked => {
+                    root.toggle-category(root.scope, row.title);
+                }
+            }
+        }
+
+        if row.kind == 1 : HorizontalLayout {
+            spacing: 12px;
+            for tool in row.tools : ToolCard {
+                width: (parent.width - 12px * (root.columns - 1)) / root.columns;
+                horizontal-stretch: 0;
+                tool: tool;
+                install(id) => {
+                    root.install(id);
+                }
+                open-directory(id) => {
+                    root.open-directory(id);
+                }
+                uninstall(id) => {
+                    root.uninstall(id);
+                }
+                cancel-task(id) => {
+                    root.cancel-task(id);
+                }
+            }
+            if row.tools.length < root.columns : Rectangle { }
+        }
+
+        if row.kind == 2 : Rectangle {
+            height: 46px;
+            border-radius: 6px;
+            background: flow-touch.has-hover ? Theme.hover-color : transparent;
+
+            HorizontalLayout {
+                padding-left: 4px;
+                padding-right: 4px;
+                spacing: 8px;
+
+                ChevronIcon {
+                    expanded: row.expanded;
+                    cross-axis-self-alignment: center;
+                }
+                Text {
+                    text: row.title;
+                    color: Theme.text-color;
+                    font-size: 13px;
+                    font-weight: 600;
+                    vertical-alignment: center;
+                }
+                Rectangle { }
+            }
+
+            flow-touch := TouchArea {
+                clicked => {
+                    root.toggle-flows();
+                }
+            }
+        }
+
+        if row.kind == 3 : Rectangle {
+            height: 400px;
+            background: Theme.surface-color;
+            border-width: 1px;
+            border-color: Theme.border-color;
+            border-radius: 8px;
+
+            VerticalLayout {
+                padding: 12px;
+                spacing: 8px;
+
+                HorizontalLayout {
+                    height: 32px;
+                    vertical-stretch: 0;
+                    spacing: 8px;
+
+                    Rectangle { }
+                    Button {
+                        text: "流程目录";
+                        clicked => {
+                            root.open-flows-dir();
+                        }
+                    }
+                    PrimaryButton {
+                        text: "导入 YAML";
+                        clicked => {
+                            root.import-flow();
+                        }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 12px;
+
+                    if root.flows.length == 0 : Text {
+                        text: "暂无流程";
+                        color: Theme.muted-color;
+                        horizontal-alignment: center;
+                        vertical-alignment: center;
+                    }
+
+                    ListView {
+                        width: 260px;
+                        for flow in root.flows: Rectangle {
+                            height: 54px;
+                            border-radius: 6px;
+                            background: flow.id == root.selected-flow-id ? Theme.surface-muted : transparent;
+
+                            VerticalLayout {
+                                padding: 8px;
+                                spacing: 3px;
+
+                                Text {
+                                    text: flow.name;
+                                    color: flow.has-error ? Theme.danger-color : (flow.builtin ? Theme.accent-color : Theme.text-color);
+                                    font-size: 13px;
+                                    overflow: elide;
+                                }
+                                Text {
+                                    text: flow.steps + (flow.builtin ? " 步 · 内置示例" : " 步");
+                                    color: Theme.muted-color;
+                                    font-size: 11px;
+                                }
+                            }
+
+                            TouchArea {
+                                clicked => {
+                                    root.select-flow(flow.id);
+                                }
+                            }
+                        }
+                    }
+
+                    Rectangle { width: 1px; background: Theme.border-color; }
+
+                    Rectangle {
+                        background: Theme.surface-color;
+                        border-width: 1px;
+                        border-color: Theme.border-color;
+                        border-radius: 8px;
+
+                        VerticalLayout {
+                            padding: 14px;
+                            spacing: 10px;
+
+                            HorizontalLayout {
+                                height: 32px;
+                                vertical-stretch: 0;
+                                spacing: 8px;
+
+                                Text {
+                                    text: root.selected-flow-name;
+                                    color: Theme.text-color;
+                                    font-size: 15px;
+                                    font-weight: 600;
+                                    overflow: elide;
+                                    vertical-alignment: center;
+                                }
+                                Rectangle { }
+                                if root.flow-deletable : Button {
+                                    text: "删除";
+                                    clicked => {
+                                        root.delete-flow();
+                                    }
+                                }
+                                PrimaryButton {
+                                    text: "运行";
+                                    enabled: root.flow-runnable;
+                                    clicked => {
+                                        root.run-flow();
+                                    }
+                                }
+                            }
+
+                            if root.flow-issues != "" : Text {
+                                text: root.flow-issues;
+                                color: Theme.danger-color;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                                vertical-stretch: 0;
+                            }
+
+                            Rectangle { height: 1px; background: Theme.border-color; }
+
+                            ListView {
+                                for step in root.flow-steps: HorizontalLayout {
+                                    height: 44px;
+                                    spacing: 10px;
+
+                                    Text {
+                                        text: (step.index + 1) + "";
+                                        color: Theme.muted-color;
+                                        font-size: 12px;
+                                        width: 20px;
+                                        vertical-alignment: center;
+                                    }
+                                    VerticalLayout {
+                                        padding-top: 4px;
+                                        spacing: 2px;
+                                        Text {
+                                            text: step.name;
+                                            color: Theme.text-color;
+                                            font-size: 13px;
+                                            overflow: elide;
+                                        }
+                                        Text {
+                                            text: step.summary;
+                                            color: Theme.muted-color;
+                                            font-size: 11px;
+                                            overflow: elide;
+                                        }
+                                    }
+                                    Text {
+                                        text: step.kind;
+                                        color: Theme.muted-color;
+                                        font-size: 11px;
+                                        width: 76px;
+                                        horizontal-alignment: right;
+                                        vertical-alignment: center;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

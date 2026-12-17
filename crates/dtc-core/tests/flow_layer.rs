@@ -105,10 +105,7 @@ fn reports_chinese_validation_errors() {
             "schema: 1\nname: 演示\nvariables:\n  1bad: x\nsteps:\n  - type: mkdir\n    path: C:/demo\n",
             "变量名不合法：1bad（仅支持字母、数字、下划线）",
         ),
-        (
-            "schema: 1\nname: 演示\nsteps: []\n",
-            "steps 不能为空",
-        ),
+        ("schema: 1\nname: 演示\nsteps: []\n", "steps 不能为空"),
     ];
 
     for (content, expected) in cases {
@@ -160,7 +157,10 @@ fn applies_locale_to_configuration_file() {
     let content = fs::read_to_string(&file).unwrap();
     assert!(content.contains("\"locale\": \"zh-cn\""), "{content}");
     assert!(!content.contains("\"locale\": \"en\""), "{content}");
-    assert!(content.contains("// 注释里的 \"locale\": \"xx\""), "{content}");
+    assert!(
+        content.contains("// 注释里的 \"locale\": \"xx\""),
+        "{content}"
+    );
     assert!(content.contains("\"debug\": true"), "{content}");
 }
 
@@ -190,13 +190,22 @@ fn loads_imports_and_rejects_flows() {
     assert!(error.contains("第 1 个步骤类型不受支持：pause"), "{error}");
 
     let source = directory.join("外部.yaml");
-    fs::write(&source, "schema: 1\nname: 测试 流程\nsteps:\n  - type: mkdir\n    path: C:/demo\n")
-        .unwrap();
+    fs::write(
+        &source,
+        "schema: 1\nname: 测试 流程\nsteps:\n  - type: mkdir\n    path: C:/demo\n",
+    )
+    .unwrap();
     let imported = flow::import_flow(&source, &directory).expect("导入失败");
     assert_eq!(imported.name, "测试 流程");
     let target = directory.join("测试-流程.yaml");
     assert!(target.is_file(), "导入目标不存在：{}", target.display());
-    assert!(imported.file_path.as_ref().map(|path| path.is_file()).unwrap_or(false));
+    assert!(
+        imported
+            .file_path
+            .as_ref()
+            .map(|path| path.is_file())
+            .unwrap_or(false)
+    );
 
     let error = flow::delete_flow(&flow::builtin_flows()[0]).expect_err("内置示例不可删除");
     assert!(error.contains("内置示例不可删除"));

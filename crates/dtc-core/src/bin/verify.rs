@@ -15,7 +15,9 @@ use dtc_core::registry::ToolRegistry;
 use dtc_core::settings::Settings;
 use dtc_core::tasks::{TaskQueue, TaskStatus};
 use dtc_core::version::VersionResolver;
-use dtc_core::win::{archive, download, env, junction, path_utils, paths::DataPaths, process};
+use dtc_core::win::{
+    archive, download, env, hash, junction, path_utils, paths::DataPaths, process,
+};
 
 #[tokio::main]
 async fn main() {
@@ -25,6 +27,7 @@ async fn main() {
     let code = match command {
         "paths" => check_paths(),
         "download" => check_download(&arguments).await,
+        "checksum" => check_checksum(&arguments).await,
         "archive" => check_archive(&arguments),
         "archive-roundtrip" => check_archive_roundtrip(),
         "junction" => check_junction(),
@@ -39,6 +42,7 @@ async fn main() {
         "flows" => check_flows().await,
         "flow" => check_flow(&arguments).await,
         "matrix" => check_matrix(&arguments).await,
+        "health" => check_health(),
         "all" => {
             let mut code = 0;
             code |= check_paths();
@@ -69,7 +73,8 @@ fn usage() {
     println!("  process            验证输出采集与超时终止进程树");
     println!("  env                只读检查环境变量与 PATH 合并");
     println!("  env-write-test     写入并删除测试环境变量（会修改用户环境变量）");
-    println!("  download [url] [目录]  下载到临时目录");
+    println!("  download [url] [目录]  下载到临时目录（同源文件支持断点续传）");
+    println!("  checksum <文件>    计算文件 SHA-256");
     println!("  detect [工具 id]   两阶段检测并打印结果");
     println!("  versions <工具 id> 解析最新版本与历史版本列表");
     println!("  settings           校验 settings.json 读写");
@@ -78,6 +83,7 @@ fn usage() {
     println!("  flows              校验内置流程样例与用户流程");
     println!("  flow <文件>        运行指定 YAML 流程（会执行其中的步骤）");
     println!("  matrix [工具 id] [--probe]  全量工具矩阵回归（依赖引用、版本解析、地址可达性）");
+    println!("  health             环境体检：PATH、版本目录、入口联接与失效环境变量");
     println!("  all                执行除下载外的全部检查");
 }
 
@@ -99,6 +105,25 @@ fn report(name: &str, ok: bool, detail: &str) {
         format!("：{detail}")
     };
     println!("[{}] {name}{suffix}", if ok { "ok" } else { "fail" });
+}
+
+fn check_health() -> i32 {
+    println!("== 环境体检 ==");
+    let report = dtc_core::health::check();
+    for issue in &report.issues {
+        let level = match issue.level {
+            dtc_core::health::HealthLevel::Error => "error",
+            dtc_core::health::HealthLevel::Warning => "warn",
+        };
+        let action = issue
+            .fix
+            .as_ref()
+            .map(|fix| format!("（可{}）", fix.label()))
+            .unwrap_or_default();
+        println!("[{level}] {}：{}{action}", issue.title, issue.detail);
+    }
+    println!("{}", report.summary());
+    0
 }
 
 fn check_paths() -> i32 {
@@ -155,13 +180,21 @@ fn check_archive_roundtrip() -> i32 {
     report(
         "解压",
         true,
-        &format!("{} ms → {}", started.elapsed().as_millis(), extracted.display()),
+        &format!(
+            "{} ms → {}",
+            started.elapsed().as_millis(),
+            extracted.display()
+        ),
     );
 
     let readme = extracted.join("readme.txt");
     let content = fs::read_to_string(&readme).unwrap_or_default();
     let ok = content.contains("第一行") && extracted.join("bin").join("demo.exe").exists();
-    report("校验解压内容与单根目录", ok, &content.trim().replace('\n', " / "));
+    report(
+        "校验解压内容与单根目录",
+        ok,
+        &content.trim().replace('\n', " / "),
+    );
     if ok { 0 } else { 1 }
 }
 
@@ -226,7 +259,11 @@ fn check_junction() -> i32 {
         removed.is_ok() && !junction::exists(&link) && target.exists(),
         "",
     );
-    if removed.is_ok() && !junction::exists(&link) { 0 } else { 1 }
+    if removed.is_ok() && !junction::exists(&link) {
+        0
+    } else {
+        1
+    }
 }
 
 async fn check_process() -> i32 {
@@ -318,7 +355,11 @@ async fn check_env(write_test: bool) -> i32 {
         ok = false;
     } else {
         let read = env::get_variable(NAME, InstallScope::User);
-        report("写入测试变量", read.as_deref() == Some("1"), &format!("{read:?}"));
+        report(
+            "写入测试变量",
+            read.as_deref() == Some("1"),
+            &format!("{read:?}"),
+        );
         ok &= read.as_deref() == Some("1");
     }
     if let Err(error) = env::remove_variable(NAME, InstallScope::User).await {
@@ -412,6 +453,30 @@ async fn check_download(arguments: &[String]) -> i32 {
     }
 }
 
+async fn check_checksum(arguments: &[String]) -> i32 {
+    println!("== SHA-256 校验 ==");
+    let Some(path) = arguments.get(1) else {
+        println!("用法：dtc-verify checksum <文件>");
+        return 2;
+    };
+    let started = Instant::now();
+    let path = PathBuf::from(path);
+    match hash::sha256_file(&path).await {
+        Ok(digest) => {
+            report(
+                "计算 SHA-256",
+                true,
+                &format!("{digest}（{} ms）", started.elapsed().as_millis()),
+            );
+            0
+        }
+        Err(error) => {
+            report("计算 SHA-256", false, &error.to_string());
+            1
+        }
+    }
+}
+
 fn assets_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
@@ -450,7 +515,9 @@ async fn check_detect(arguments: &[String]) -> i32 {
             info.tool.id,
             info.state.as_str(),
             info.version.clone().unwrap_or_else(|| "-".to_string()),
-            info.executable_path.clone().unwrap_or_else(|| "-".to_string())
+            info.executable_path
+                .clone()
+                .unwrap_or_else(|| "-".to_string())
         );
     }
     report(
@@ -515,7 +582,9 @@ async fn check_versions(arguments: &[String]) -> i32 {
 
     if tool.has_version_list() {
         let started = Instant::now();
-        let entries = resolver.list_versions(tool, &mirror.id, &mirror.base_url).await;
+        let entries = resolver
+            .list_versions(tool, &mirror.id, &mirror.base_url)
+            .await;
         let preview: Vec<String> = entries
             .iter()
             .take(6)
@@ -544,7 +613,11 @@ fn check_settings() -> i32 {
     report(
         "读取 settings.json",
         true,
-        &format!("{} 条安装记录（{}）", existing.installs.len(), path.display()),
+        &format!(
+            "{} 条安装记录（{}）",
+            existing.installs.len(),
+            path.display()
+        ),
     );
 
     let mut settings = existing.clone();
@@ -562,16 +635,16 @@ fn check_settings() -> i32 {
     let reloaded = Settings::load(&temporary);
     let record = reloaded.install_of("dtc-verify");
     let ok = record
-        .map(|item| {
-            item.version.as_deref() == Some("0.0.0") && item.scope == InstallScope::User
-        })
+        .map(|item| item.version.as_deref() == Some("0.0.0") && item.scope == InstallScope::User)
         .unwrap_or(false);
     report(
         "写入并回读",
         ok,
         &format!(
             "installedAt={}",
-            record.map(|item| item.installed_at.clone()).unwrap_or_default()
+            record
+                .map(|item| item.installed_at.clone())
+                .unwrap_or_default()
         ),
     );
     let _ = std::fs::remove_file(&temporary);
@@ -647,10 +720,7 @@ fn check_plan(arguments: &[String]) -> i32 {
     let mut failed = 0;
     let mut samples: Vec<String> = Vec::new();
     for tool in &tools {
-        let version = tool
-            .fallback_version()
-            .unwrap_or("0.0.0")
-            .to_string();
+        let version = tool.fallback_version().unwrap_or("0.0.0").to_string();
         let mirror = tool.default_mirror();
         for scope in tool.install_scopes() {
             let manager_only = tool
@@ -663,10 +733,7 @@ fn check_plan(arguments: &[String]) -> i32 {
 
             // 没有下载地址模板的工具（如 MinGW）从版本目录取精确地址。
             let has_template = tool.artifact_for(scope).is_some()
-                || mirror
-                    .artifacts
-                    .iter()
-                    .any(|(item, _)| *item == scope);
+                || mirror.artifacts.iter().any(|(item, _)| *item == scope);
             if !has_template {
                 if tool.has_version_list() {
                     online_only += 1;
@@ -733,11 +800,7 @@ async fn check_flows() -> i32 {
         if !ok {
             failed += 1;
         }
-        report(
-            &item.name,
-            ok,
-            &format!("{} 个步骤", item.steps.len()),
-        );
+        report(&item.name, ok, &format!("{} 个步骤", item.steps.len()));
         for issue in item.issues.iter().filter(|issue| issue.is_error) {
             println!("    {}", issue.message);
         }
@@ -748,7 +811,11 @@ async fn check_flows() -> i32 {
         .into_iter()
         .filter(|item| !item.builtin)
         .collect();
-    println!("  用户流程：{} 个（{}）", user_flows.len(), directory.display());
+    println!(
+        "  用户流程：{} 个（{}）",
+        user_flows.len(),
+        directory.display()
+    );
     for item in user_flows.iter().filter(|item| item.has_errors()) {
         println!("  [fail] {}：{}", item.name, item.error_text());
     }
@@ -805,19 +872,26 @@ async fn check_flow(arguments: &[String]) -> i32 {
     let engine = FlowEngine::new(&client, &tools);
     let queue = TaskQueue::new(None);
     let (status, snapshot) = queue
-        .run("flow", &format!("流程：{}", config.name), |context| async move {
-            engine.run(&config, &context).await
-        })
+        .run(
+            "flow",
+            &format!("流程：{}", config.name),
+            |context| async move { engine.run(&config, &context).await },
+        )
         .await;
     for entry in &snapshot.logs {
         println!("  {} {}", entry.time, entry.message);
     }
     report("流程执行", status == TaskStatus::Succeeded, status.as_str());
-    if status == TaskStatus::Succeeded { 0 } else { 1 }
+    if status == TaskStatus::Succeeded {
+        0
+    } else {
+        1
+    }
 }
 
 #[derive(Clone)]
-struct MatrixVersion {    version: String,
+struct MatrixVersion {
+    version: String,
     from_fallback: bool,
     millis: u128,
     error: Option<String>,
@@ -888,11 +962,7 @@ async fn check_matrix(arguments: &[String]) -> i32 {
             }
         }
         if !tool.requires.is_empty() {
-            println!(
-                "  [note] {} 依赖：{}",
-                tool.id,
-                tool.requires.join("、")
-            );
+            println!("  [note] {} 依赖：{}", tool.id, tool.requires.join("、"));
         }
         for editor in &all_tools {
             if editor.is_editor() && !editor.editor_extensions_for(&tool.id).is_empty() {
@@ -916,10 +986,7 @@ async fn check_matrix(arguments: &[String]) -> i32 {
             }
             let mirror = tool.default_mirror();
             let has_template = tool.artifact_for(scope).is_some()
-                || mirror
-                    .artifacts
-                    .iter()
-                    .any(|(item, _)| *item == scope);
+                || mirror.artifacts.iter().any(|(item, _)| *item == scope);
             if has_template {
                 let version = tool.fallback_version().unwrap_or("0.0.0");
                 match InstallService::plan(tool, scope, &mirror.id, version) {
@@ -1160,11 +1227,8 @@ async fn resolve_matrix_versions(
         if set.is_empty() {
             break;
         }
-        match set.join_next().await {
-            Some(Ok((id, entry))) => {
-                results.insert(id, entry);
-            }
-            Some(Err(_)) | None => {}
+        if let Some(Ok((id, entry))) = set.join_next().await {
+            results.insert(id, entry);
         }
     }
     results
@@ -1215,15 +1279,12 @@ async fn probe_matrix_targets(
                                             .await,
                                     );
                                 }
-                                if let Some(url) = lookup
-                                    .as_ref()
-                                    .and_then(|entries| {
-                                        entries
-                                            .iter()
-                                            .find(|entry| entry.version == version)
-                                            .and_then(|entry| entry.download_url.clone())
-                                    })
-                                {
+                                if let Some(url) = lookup.as_ref().and_then(|entries| {
+                                    entries
+                                        .iter()
+                                        .find(|entry| entry.version == version)
+                                        .and_then(|entry| entry.download_url.clone())
+                                }) {
                                     targets.push((scope.as_str().to_string(), url));
                                 }
                             }
@@ -1251,13 +1312,9 @@ async fn probe_matrix_targets(
         if set.is_empty() {
             break;
         }
-        match set.join_next().await {
-            Some(Ok((id, items))) => {
-                results.insert(id, items);
-            }
-            Some(Err(_)) | None => {}
+        if let Some(Ok((id, items))) = set.join_next().await {
+            results.insert(id, items);
         }
     }
     results
 }
-

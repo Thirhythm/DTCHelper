@@ -33,7 +33,8 @@ pub fn extract(archive: &Path, destination: &Path) -> Result<PathBuf, ArchiveErr
     fs::create_dir_all(destination)?;
 
     let file = fs::File::open(archive)?;
-    let mut zip = zip::ZipArchive::new(file).map_err(|error| ArchiveError::Zip(error.to_string()))?;
+    let mut zip =
+        zip::ZipArchive::new(file).map_err(|error| ArchiveError::Zip(error.to_string()))?;
 
     for index in 0..zip.len() {
         let mut entry = zip
@@ -90,10 +91,7 @@ pub fn move_directory_contents(source: &Path, destination: &Path) -> Result<(), 
 }
 
 /// 把 zip 打包到指定路径，供离线验证使用。
-pub fn create_zip(
-    destination: &Path,
-    entries: &[(String, Vec<u8>)],
-) -> Result<(), ArchiveError> {
+pub fn create_zip(destination: &Path, entries: &[(String, Vec<u8>)]) -> Result<(), ArchiveError> {
     use std::io::Write;
 
     if let Some(parent) = destination.parent() {

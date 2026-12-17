@@ -1,865 +1,14 @@
 ﻿import { Button, CheckBox, ComboBox, LineEdit, ListView, ProgressIndicator, ScrollView } from "std-widgets.slint";
 import { Theme } from "theme.slint";
-
-export struct ToolRow {
-    id: string,
-    name: string,
-    state: int,
-    version: string,
-    source: string,
-    path: string,
-    message: string,
-    installed: bool,
-    outdated: bool,
-    can-uninstall: bool,
-    checking: bool,
-    active: bool,
-    progress: float,
-    task-message: string,
-    icon: image,
-    has-icon: bool,
-}
-
-export struct ListRow {
-    // 0 分类标题，1 工具卡片行，2 流程折叠标题，3 流程内容
-    kind: int,
-    title: string,
-    count: int,
-    // 一行内的工具卡片，数量随窗口宽度变化
-    tools: [ToolRow],
-    expanded: bool,
-}
-
-export struct TaskRowUI {
-    id: string,
-    title: string,
-    status: int,
-    progress: float,
-    message: string,
-    active: bool,
-}
-
-export struct LogRowUI {
-    time: string,
-    message: string,
-    level: int,
-}
-
-export struct FlowRow {
-    id: string,
-    name: string,
-    steps: int,
-    has-error: bool,
-    builtin: bool,
-}
-
-export struct FlowStepRow {
-    index: int,
-    name: string,
-    summary: string,
-    kind: string,
-}
-
-export struct DependencyRow {
-    // 0 依赖勾选，1 版本标题，2 版本下拉，3 错误信息，4 扩展标题，5 扩展勾选
-    kind: int,
-    dep-index: int,
-    ext-index: int,
-    label: string,
-    checked: bool,
-    version-labels: [string],
-    version-index: int,
-    loading: bool,
-}
-
-// ---- 图标 ----
-
-component PackageIcon inherits Path {
-    in property <color> stroke-color: Theme.accent-color;
-    width: 24px;
-    height: 24px;
-    viewbox-width: 24;
-    viewbox-height: 24;
-    commands: "M 12 2.5 L 21.5 7.2 L 21.5 16.8 L 12 21.5 L 2.5 16.8 L 2.5 7.2 Z M 2.5 7.2 L 12 12 L 21.5 7.2 M 12 12 L 12 21.5";
-    stroke: stroke-color;
-    stroke-width: 1.4px;
-    fill: transparent;
-}
-
-component CheckIcon inherits Path {
-    in property <color> stroke-color: Theme.success-color;
-    width: 18px;
-    height: 18px;
-    viewbox-width: 18;
-    viewbox-height: 18;
-    commands: "M 3 9.5 L 7 13.5 L 15 4.5";
-    stroke: stroke-color;
-    stroke-width: 1.6px;
-    fill: transparent;
-}
-
-component FolderIcon inherits Path {
-    width: 16px;
-    height: 16px;
-    viewbox-width: 16;
-    viewbox-height: 16;
-    commands: "M 1.5 4 L 6.5 4 L 8 5.5 L 14.5 5.5 L 14.5 12.5 L 1.5 12.5 Z";
-    stroke: Theme.muted-color;
-    stroke-width: 1.2px;
-    fill: transparent;
-}
-
-component TrashIcon inherits Path {
-    width: 16px;
-    height: 16px;
-    viewbox-width: 16;
-    viewbox-height: 16;
-    commands: "M 2.5 4 L 13.5 4 M 6 4 L 6 2 L 10 2 L 10 4 M 4 4 L 4.8 13.5 L 11.2 13.5 L 12 4 M 6.5 6.5 L 6.5 11.5 M 9.5 6.5 L 9.5 11.5";
-    stroke: Theme.muted-color;
-    stroke-width: 1.2px;
-    fill: transparent;
-}
-
-component RefreshIcon inherits Path {
-    in property <color> stroke-color: Theme.muted-color;
-    width: 16px;
-    height: 16px;
-    viewbox-width: 16;
-    viewbox-height: 16;
-    commands: "M 13.5 8 A 5.5 5.5 0 1 1 11.5 3.6 M 11.5 0.8 L 11.5 4.2 L 8.2 4.2";
-    stroke: stroke-color;
-    stroke-width: 1.3px;
-    fill: transparent;
-}
-
-component ChevronIcon inherits Rectangle {
-    in property <bool> expanded: false;
-    width: 12px;
-    height: 12px;
-    background: transparent;
-
-    if !root.expanded : Path {
-        width: 12px;
-        height: 12px;
-        viewbox-width: 12;
-        viewbox-height: 12;
-        commands: "M 4 2 L 8.5 6 L 4 10";
-        stroke: Theme.muted-color;
-        stroke-width: 1.4px;
-        fill: transparent;
-    }
-    if root.expanded : Path {
-        width: 12px;
-        height: 12px;
-        viewbox-width: 12;
-        viewbox-height: 12;
-        commands: "M 2 4 L 6 8.5 L 10 4";
-        stroke: Theme.muted-color;
-        stroke-width: 1.4px;
-        fill: transparent;
-    }
-}
-
-// ---- 基础控件 ----
-
-component IconButton inherits Rectangle {
-    // 0 文件夹，1 删除，2 刷新
-    in property <int> kind: 0;
-    in property <bool> enabled: true;
-    callback clicked();
-
-    width: 28px;
-    height: 28px;
-    horizontal-stretch: 0;
-    vertical-stretch: 0;
-    border-radius: 4px;
-    background: touch.has-hover && enabled ? Theme.hover-color : transparent;
-    opacity: enabled ? 1 : 0.4;
-
-    touch := TouchArea {
-        clicked => {
-            if (root.enabled) {
-                root.clicked();
-            }
-        }
-    }
-
-    if kind == 0 : FolderIcon {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-    }
-    if kind == 1 : TrashIcon {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-    }
-    if kind == 2 : RefreshIcon {
-        x: (parent.width - self.width) / 2;
-        y: (parent.height - self.height) / 2;
-    }
-}
-
-component PrimaryButton inherits Rectangle {
-    in property <string> text;
-    in property <bool> enabled: true;
-    callback clicked();
-
-    height: 32px;
-    horizontal-stretch: 0;
-    vertical-stretch: 0;
-    border-radius: 4px;
-    background: !enabled ? Theme.muted-color : touch.has-hover ? Theme.accent-color.darker(0.12) : Theme.accent-color;
-
-    HorizontalLayout {
-        padding-left: 14px;
-        padding-right: 14px;
-        alignment: center;
-        Text {
-            text: root.text;
-            color: #ffffff;
-            font-size: 13px;
-            horizontal-alignment: center;
-            vertical-alignment: center;
-        }
-    }
-
-    touch := TouchArea {
-        clicked => {
-            if (root.enabled) {
-                root.clicked();
-            }
-        }
-    }
-}
-
-component StatusChip inherits Rectangle {
-    in property <int> state: 0;
-
-    property <color> tone: state == 1 ? Theme.success-color : state == 2 ? Theme.warning-color : state == 3 ? Theme.accent-color : Theme.muted-color;
-    property <string> caption: state == 1 ? "已安装" : state == 2 ? "可升级" : state == 3 ? "检测中" : "未安装";
-
-    width: 60px;
-    height: 20px;
-    horizontal-stretch: 0;
-    vertical-stretch: 0;
-    border-radius: 10px;
-    background: tone.transparentize(0.88);
-
-    Text {
-        text: caption;
-        color: tone;
-        font-size: 11px;
-        font-weight: 600;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-}
-
-component SideItem inherits Rectangle {
-    in property <string> title;
-    in property <bool> selected: false;
-    callback clicked();
-
-    height: 36px;
-    border-radius: 6px;
-    background: selected ? Theme.accent-color : (touch.has-hover ? Theme.hover-color : transparent);
-
-    touch := TouchArea {
-        clicked => {
-            root.clicked();
-        }
-    }
-
-    HorizontalLayout {
-        padding-left: 10px;
-        Text {
-            text: title;
-            color: selected ? #ffffff : Theme.text-color;
-            font-size: 13px;
-            vertical-alignment: center;
-        }
-    }
-}
-
-component RadioItem inherits Rectangle {
-    in property <string> text;
-    in property <bool> selected: false;
-    callback picked();
-
-    height: 28px;
-    horizontal-stretch: 0;
-    vertical-stretch: 0;
-    background: transparent;
-
-    HorizontalLayout {
-        padding-left: 2px;
-        padding-right: 12px;
-        spacing: 8px;
-        alignment: start;
-
-        VerticalLayout {
-            width: 16px;
-            alignment: center;
-
-            Rectangle {
-                width: 16px;
-                height: 16px;
-                border-radius: 8px;
-                border-width: 1px;
-                border-color: root.selected ? Theme.accent-color : Theme.muted-color;
-                background: transparent;
-
-                if root.selected : Rectangle {
-                    x: 4px;
-                    y: 4px;
-                    width: 8px;
-                    height: 8px;
-                    border-radius: 4px;
-                    background: Theme.accent-color;
-                }
-            }
-        }
-        Text {
-            text: root.text;
-            color: Theme.text-color;
-            font-size: 13px;
-            vertical-alignment: center;
-        }
-    }
-
-    touch := TouchArea {
-        clicked => {
-            root.picked();
-        }
-    }
-}
-
-component ToolCard inherits Rectangle {
-    in property <ToolRow> tool;
-    callback install(string);
-    callback open-directory(string);
-    callback uninstall(string);
-    callback cancel-task(string);
-
-    background: Theme.surface-color;
-    border-width: 1px;
-    border-color: Theme.border-color;
-    border-radius: 8px;
-
-    VerticalLayout {
-        padding: 16px;
-        spacing: 0px;
-
-        HorizontalLayout {
-            height: 40px;
-            spacing: 12px;
-            vertical-stretch: 0;
-
-            Rectangle {
-                width: 40px;
-                height: 40px;
-                horizontal-stretch: 0;
-                border-radius: 10px;
-                background: Theme.dark ? #f2f4f8 : Theme.accent-soft;
-
-                if tool.has-icon : Image {
-                    width: 22px;
-                    height: 22px;
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                    source: tool.icon;
-                    image-fit: contain;
-                }
-                if !tool.has-icon : PackageIcon {
-                    width: 22px;
-                    height: 22px;
-                    x: (parent.width - self.width) / 2;
-                    y: (parent.height - self.height) / 2;
-                }
-            }
-
-            Text {
-                text: tool.name;
-                color: Theme.text-color;
-                font-size: 15px;
-                font-weight: 600;
-                overflow: elide;
-                vertical-alignment: center;
-            }
-
-            StatusChip { state: tool.state; }
-        }
-
-        Rectangle {
-            height: 14px;
-            vertical-stretch: 0;
-        }
-
-        if tool.checking : HorizontalLayout {
-            height: 16px;
-            spacing: 10px;
-            vertical-stretch: 0;
-            ProgressIndicator {
-                width: 16px;
-                height: 16px;
-                horizontal-stretch: 0;
-                vertical-stretch: 0;
-                indeterminate: true;
-            }
-            Text {
-                text: "检测中";
-                color: Theme.muted-color;
-                font-size: 12px;
-                vertical-alignment: center;
-            }
-        }
-
-        if !tool.checking && tool.installed : VerticalLayout {
-            spacing: 6px;
-            vertical-stretch: 0;
-
-            HorizontalLayout {
-                spacing: 8px;
-                if tool.version != "" : Text {
-                    text: "v" + tool.version;
-                    color: Theme.text-color;
-                    font-size: 13px;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                }
-                if tool.source != "" : Text {
-                    text: tool.source;
-                    color: Theme.muted-color;
-                    font-size: 12px;
-                    vertical-alignment: center;
-                }
-                Rectangle { }
-            }
-            Text {
-                text: tool.path;
-                color: Theme.muted-color;
-                font-size: 12px;
-                overflow: elide;
-            }
-        }
-
-        if !tool.checking && !tool.installed : Text {
-            text: tool.message == "" ? (tool.can-uninstall ? "未检测到本地安装" : "未检测到安装") : tool.message;
-            color: Theme.muted-color;
-            font-size: 13px;
-            wrap: word-wrap;
-        }
-
-        Rectangle { }
-
-        if tool.active : VerticalLayout {
-            spacing: 6px;
-            vertical-stretch: 0;
-            ProgressIndicator { progress: tool.progress; }
-            HorizontalLayout {
-                spacing: 8px;
-                Text {
-                    text: tool.task-message;
-                    color: Theme.muted-color;
-                    font-size: 12px;
-                    overflow: elide;
-                    vertical-alignment: center;
-                }
-                Rectangle { }
-                Button {
-                    text: "取消";
-                    clicked => {
-                        root.cancel-task(tool.id);
-                    }
-                }
-            }
-        }
-
-        if !tool.active : HorizontalLayout {
-            spacing: 8px;
-            vertical-stretch: 0;
-            PrimaryButton {
-                text: tool.installed ? (tool.outdated ? "升级" : "重新安装") : "安装";
-                enabled: !tool.checking;
-                clicked => {
-                    root.install(tool.id);
-                }
-            }
-            if tool.installed : IconButton {
-                kind: 0;
-                clicked => {
-                    root.open-directory(tool.id);
-                }
-            }
-            if tool.can-uninstall : IconButton {
-                kind: 1;
-                clicked => {
-                    root.uninstall(tool.id);
-                }
-            }
-            Rectangle { }
-        }
-    }
-}
-
-component ToolList inherits ListView {
-    in property <[ListRow]> rows;
-    // 每行卡片列数，由窗口宽度决定
-    in property <int> columns: 2;
-    // 0 首页，1 工具链安装
-    in property <int> scope: 0;
-    in property <[FlowRow]> flows: [];
-    in property <string> selected-flow-id: "";
-    in property <string> selected-flow-name: "";
-    in property <string> flow-issues: "";
-    in property <[FlowStepRow]> flow-steps: [];
-    in property <bool> flow-runnable: false;
-    in property <bool> flow-deletable: false;
-    callback install(string);
-    callback open-directory(string);
-    callback uninstall(string);
-    callback cancel-task(string);
-    callback toggle-category(int, string);
-    callback toggle-flows();
-    callback select-flow(string);
-    callback run-flow();
-    callback import-flow();
-    callback delete-flow();
-    callback open-flows-dir();
-
-    for row in rows: Rectangle {
-        height: row.kind == 0 ? 34px : row.kind == 1 ? 206px : row.kind == 2 ? 46px : 400px;
-
-        if row.kind == 0 : Rectangle {
-            height: 34px;
-            border-radius: 4px;
-            background: header-touch.has-hover ? Theme.hover-color : transparent;
-
-            HorizontalLayout {
-                padding-left: 4px;
-                padding-right: 4px;
-                spacing: 8px;
-                vertical-stretch: 0;
-
-                ChevronIcon {
-                    expanded: row.expanded;
-                    cross-axis-self-alignment: center;
-                }
-                Text {
-                    text: row.title;
-                    color: Theme.muted-color;
-                    font-size: 13px;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                    horizontal-stretch: 0;
-                }
-                Rectangle { }
-            }
-
-            header-touch := TouchArea {
-                clicked => {
-                    root.toggle-category(root.scope, row.title);
-                }
-            }
-        }
-
-        if row.kind == 1 : HorizontalLayout {
-            spacing: 12px;
-            for tool in row.tools : ToolCard {
-                width: (parent.width - 12px * (root.columns - 1)) / root.columns;
-                horizontal-stretch: 0;
-                tool: tool;
-                install(id) => {
-                    root.install(id);
-                }
-                open-directory(id) => {
-                    root.open-directory(id);
-                }
-                uninstall(id) => {
-                    root.uninstall(id);
-                }
-                cancel-task(id) => {
-                    root.cancel-task(id);
-                }
-            }
-            if row.tools.length < root.columns : Rectangle { }
-        }
-
-        if row.kind == 2 : Rectangle {
-            height: 46px;
-            border-radius: 6px;
-            background: flow-touch.has-hover ? Theme.hover-color : transparent;
-
-            HorizontalLayout {
-                padding-left: 4px;
-                padding-right: 4px;
-                spacing: 8px;
-
-                ChevronIcon {
-                    expanded: row.expanded;
-                    cross-axis-self-alignment: center;
-                }
-                Text {
-                    text: row.title;
-                    color: Theme.text-color;
-                    font-size: 13px;
-                    font-weight: 600;
-                    vertical-alignment: center;
-                }
-                Rectangle { }
-            }
-
-            flow-touch := TouchArea {
-                clicked => {
-                    root.toggle-flows();
-                }
-            }
-        }
-
-        if row.kind == 3 : Rectangle {
-            height: 400px;
-            background: Theme.surface-color;
-            border-width: 1px;
-            border-color: Theme.border-color;
-            border-radius: 8px;
-
-            VerticalLayout {
-                padding: 12px;
-                spacing: 8px;
-
-                HorizontalLayout {
-                    height: 32px;
-                    vertical-stretch: 0;
-                    spacing: 8px;
-
-                    Rectangle { }
-                    Button {
-                        text: "流程目录";
-                        clicked => {
-                            root.open-flows-dir();
-                        }
-                    }
-                    PrimaryButton {
-                        text: "导入 YAML";
-                        clicked => {
-                            root.import-flow();
-                        }
-                    }
-                }
-
-                HorizontalLayout {
-                    spacing: 12px;
-
-                    if root.flows.length == 0 : Text {
-                        text: "暂无流程";
-                        color: Theme.muted-color;
-                        horizontal-alignment: center;
-                        vertical-alignment: center;
-                    }
-
-                    ListView {
-                        width: 260px;
-                        for flow in root.flows: Rectangle {
-                            height: 54px;
-                            border-radius: 6px;
-                            background: flow.id == root.selected-flow-id ? Theme.surface-muted : transparent;
-
-                            VerticalLayout {
-                                padding: 8px;
-                                spacing: 3px;
-
-                                Text {
-                                    text: flow.name;
-                                    color: flow.has-error ? Theme.danger-color : (flow.builtin ? Theme.accent-color : Theme.text-color);
-                                    font-size: 13px;
-                                    overflow: elide;
-                                }
-                                Text {
-                                    text: flow.steps + (flow.builtin ? " 步 · 内置示例" : " 步");
-                                    color: Theme.muted-color;
-                                    font-size: 11px;
-                                }
-                            }
-
-                            TouchArea {
-                                clicked => {
-                                    root.select-flow(flow.id);
-                                }
-                            }
-                        }
-                    }
-
-                    Rectangle { width: 1px; background: Theme.border-color; }
-
-                    Rectangle {
-                        background: Theme.surface-color;
-                        border-width: 1px;
-                        border-color: Theme.border-color;
-                        border-radius: 8px;
-
-                        VerticalLayout {
-                            padding: 14px;
-                            spacing: 10px;
-
-                            HorizontalLayout {
-                                height: 32px;
-                                vertical-stretch: 0;
-                                spacing: 8px;
-
-                                Text {
-                                    text: root.selected-flow-name;
-                                    color: Theme.text-color;
-                                    font-size: 15px;
-                                    font-weight: 600;
-                                    overflow: elide;
-                                    vertical-alignment: center;
-                                }
-                                Rectangle { }
-                                if root.flow-deletable : Button {
-                                    text: "删除";
-                                    clicked => {
-                                        root.delete-flow();
-                                    }
-                                }
-                                PrimaryButton {
-                                    text: "运行";
-                                    enabled: root.flow-runnable;
-                                    clicked => {
-                                        root.run-flow();
-                                    }
-                                }
-                            }
-
-                            if root.flow-issues != "" : Text {
-                                text: root.flow-issues;
-                                color: Theme.danger-color;
-                                font-size: 12px;
-                                wrap: word-wrap;
-                                vertical-stretch: 0;
-                            }
-
-                            Rectangle { height: 1px; background: Theme.border-color; }
-
-                            ListView {
-                                for step in root.flow-steps: HorizontalLayout {
-                                    height: 44px;
-                                    spacing: 10px;
-
-                                    Text {
-                                        text: (step.index + 1) + "";
-                                        color: Theme.muted-color;
-                                        font-size: 12px;
-                                        width: 20px;
-                                        vertical-alignment: center;
-                                    }
-                                    VerticalLayout {
-                                        padding-top: 4px;
-                                        spacing: 2px;
-                                        Text {
-                                            text: step.name;
-                                            color: Theme.text-color;
-                                            font-size: 13px;
-                                            overflow: elide;
-                                        }
-                                        Text {
-                                            text: step.summary;
-                                            color: Theme.muted-color;
-                                            font-size: 11px;
-                                            overflow: elide;
-                                        }
-                                    }
-                                    Text {
-                                        text: step.kind;
-                                        color: Theme.muted-color;
-                                        font-size: 11px;
-                                        width: 76px;
-                                        horizontal-alignment: right;
-                                        vertical-alignment: center;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-}
-
-component Section inherits Rectangle {
-    in property <string> title;
-
-    background: Theme.surface-color;
-    border-width: 1px;
-    border-color: Theme.border-color;
-    border-radius: 8px;
-
-    VerticalLayout {
-        padding: 14px;
-        spacing: 8px;
-        Text {
-            text: root.title;
-            color: Theme.text-color;
-            font-size: 14px;
-            font-weight: 600;
-        }
-        Rectangle { height: 1px; background: Theme.border-color; }
-        @children
-    }
-}
-
-component PathRow inherits HorizontalLayout {
-    in property <string> label;
-    in property <string> path;
-    callback open();
-
-    spacing: 8px;
-    height: 24px;
-
-    Text {
-        text: root.label;
-        color: Theme.muted-color;
-        font-size: 12px;
-        width: 96px;
-        vertical-alignment: center;
-    }
-    Text {
-        text: root.path;
-        color: Theme.text-color;
-        font-size: 12px;
-        overflow: elide;
-        vertical-alignment: center;
-    }
-    Rectangle { }
-    Button {
-        text: "打开";
-        clicked => {
-            root.open();
-        }
-    }
-}
-
-component StepDot inherits Rectangle {
-    in property <int> index;
-    in property <bool> active;
-    in property <bool> done;
-
-    width: 20px;
-    height: 20px;
-    horizontal-stretch: 0;
-    vertical-stretch: 0;
-    border-radius: 10px;
-    border-width: 1px;
-    border-color: active || done ? Theme.accent-color : Theme.border-color;
-    background: active || done ? Theme.accent-color : transparent;
-
-    Text {
-        text: index + "";
-        color: active || done ? #ffffff : Theme.muted-color;
-        font-size: 11px;
-        horizontal-alignment: center;
-        vertical-alignment: center;
-    }
-}
+import { DependencyRow, FlowRow, FlowStepRow, HealthRow, ListRow, LogRowUI, TaskRowUI, ToolRow } from "components/models.slint";
+import { CheckIcon, ChevronIcon, PackageIcon } from "components/icons.slint";
+import { IconButton, PathRow, PrimaryButton, RadioItem, Section, SideItem, StatusChip, StepDot } from "components/widgets.slint";
+import { ToolList } from "components/tool_list.slint";
+import { SettingsPage } from "components/settings_page.slint";
+import { ConfirmDialog } from "components/confirm_dialog.slint";
+import { TaskCenter } from "components/task_center.slint";
+import { InstallDialog } from "components/install_dialog.slint";
+import { SearchBar } from "components/search_bar.slint";
 
 export component AppWindow inherits Window {
     title: "DTCHelper";
@@ -884,6 +33,13 @@ export component AppWindow inherits Window {
     out property <length> viewport-width: self.width;
     in property <string> issues-text: "";
 
+    // 搜索与筛选
+    in-out property <string> search-text: "";
+    in-out property <bool> installed-only: false;
+    in-out property <bool> sort-by-name: false;
+    // 搜索或筛选后没有任何工具
+    in property <bool> install-empty: false;
+
     // 自定义流程
     in property <[FlowRow]> flows: [];
     in-out property <string> selected-flow-id: "";
@@ -903,7 +59,13 @@ export component AppWindow inherits Window {
     in property <string> config-path: "";
     in property <string> flows-path: "";
     in property <string> downloads-path: "";
+    in property <string> logs-path: "";
     in property <string> toolchains-path: "";
+    // 环境体检
+    in property <[HealthRow]> health-rows: [];
+    in property <string> health-summary: "";
+    in property <string> health-notice: "";
+    in property <bool> health-running: false;
 
     // 底部任务栏
     in property <bool> has-current-task: false;
@@ -922,6 +84,8 @@ export component AppWindow inherits Window {
     in property <string> selected-task-title: "";
     in property <string> selected-task-message: "";
     in property <bool> selected-task-active: false;
+    in property <bool> selected-task-retryable: false;
+    in property <bool> selected-task-can-switch-source: false;
     in property <[LogRowUI]> selected-task-logs: [];
 
     // 安装对话框（三步向导）
@@ -982,9 +146,14 @@ export component AppWindow inherits Window {
     callback cancel-task(string);
     callback clear-finished();
     callback select-task(string);
+    callback retry-task(string, int);
 
     callback toggle-category(int, string);
     callback toggle-flows();
+    callback search-edited(string);
+    callback search-cleared();
+    callback toggle-installed-only(bool);
+    callback toggle-sort-by-name(bool);
 
     callback dialog-cancel();
     callback dialog-previous();
@@ -1014,6 +183,8 @@ export component AppWindow inherits Window {
     callback set-auto-clear(bool);
     callback clear-cache();
     callback open-path(string);
+    callback health-check();
+    callback health-fix(int);
 
     init => {
         Theme.dark = dark-mode;
@@ -1108,6 +279,20 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    SearchBar {
+                        search-text <=> root.search-text;
+                        sort-by-name <=> root.sort-by-name;
+                        search-edited(value) => {
+                            root.search-edited(value);
+                        }
+                        search-cleared => {
+                            root.search-cleared();
+                        }
+                        sort-by-name-toggled(checked) => {
+                            root.toggle-sort-by-name(checked);
+                        }
+                    }
+
                     if root.home-empty : VerticalLayout {
                         alignment: center;
                         spacing: 12px;
@@ -1121,11 +306,11 @@ export component AppWindow inherits Window {
                             }
                         }
                         Text {
-                            text: "暂无已配置工具链";
+                            text: root.search-text == "" ? "暂无已配置工具链" : "未找到匹配的工具链";
                             color: Theme.muted-color;
                             horizontal-alignment: center;
                         }
-                        HorizontalLayout {
+                        if root.search-text == "" : HorizontalLayout {
                             alignment: center;
                             PrimaryButton {
                                 text: "去安装";
@@ -1207,6 +392,25 @@ export component AppWindow inherits Window {
                         }
                     }
 
+                    SearchBar {
+                        show-installed-filter: true;
+                        search-text <=> root.search-text;
+                        installed-only <=> root.installed-only;
+                        sort-by-name <=> root.sort-by-name;
+                        search-edited(value) => {
+                            root.search-edited(value);
+                        }
+                        search-cleared => {
+                            root.search-cleared();
+                        }
+                        installed-only-toggled(checked) => {
+                            root.toggle-installed-only(checked);
+                        }
+                        sort-by-name-toggled(checked) => {
+                            root.toggle-sort-by-name(checked);
+                        }
+                    }
+
                     if root.issues-text != "" : Rectangle {
                         height: 36px;
                         border-radius: 6px;
@@ -1223,6 +427,13 @@ export component AppWindow inherits Window {
                                 overflow: elide;
                             }
                         }
+                    }
+
+                    if root.install-empty : Text {
+                        text: "没有匹配的工具链，试试调整搜索关键词或筛选条件";
+                        color: Theme.muted-color;
+                        font-size: 12px;
+                        vertical-stretch: 0;
                     }
 
                     ToolList {
@@ -1272,133 +483,40 @@ export component AppWindow inherits Window {
                     }
                 }
             }
-
+            // 璁剧疆
             // 设置
-            if root.page == 2 : Rectangle {
+            if root.page == 2 : SettingsPage {
                 width: parent.width;
                 height: parent.height;
-
-                ScrollView {
-                    width: parent.width;
-                    height: parent.height;
-
-                    VerticalLayout {
-                        padding: 24px;
-                        spacing: 12px;
-
-                        Text {
-                            text: "设置";
-                            color: Theme.text-color;
-                            font-size: 20px;
-                            font-weight: 600;
-                            vertical-stretch: 0;
-                        }
-
-                        Section {
-                            vertical-stretch: 0;
-                            title: "工具链配置";
-
-                            HorizontalLayout {
-                                height: 32px;
-                                vertical-stretch: 0;
-                                spacing: 8px;
-
-                                Button {
-                                    text: "重新加载配置";
-                                    clicked => {
-                                        root.reload();
-                                    }
-                                }
-                                Button {
-                                    text: "打开配置目录";
-                                    clicked => {
-                                        root.open-path(root.config-path);
-                                    }
-                                }
-                                Rectangle { }
-                            }
-                        }
-
-                        Section {
-                            vertical-stretch: 0;
-                            title: "下载缓存";
-
-                            HorizontalLayout {
-                                height: 32px;
-                                vertical-stretch: 0;
-                                spacing: 8px;
-
-                                Text {
-                                    text: root.cache-text;
-                                    color: Theme.muted-color;
-                                    font-size: 12px;
-                                    vertical-alignment: center;
-                                }
-                                Rectangle { }
-                                Button {
-                                    text: "清除缓存";
-                                    clicked => {
-                                        root.clear-cache();
-                                    }
-                                }
-                            }
-
-                            auto-check := CheckBox {
-                                text: "任务结束后自动清除缓存";
-                                checked: root.auto-clear-cache;
-                                toggled => {
-                                    root.set-auto-clear(auto-check.checked);
-                                }
-                            }
-                        }
-
-                        Section {
-                            vertical-stretch: 0;
-                            title: "本地目录";
-
-                            PathRow {
-                                label: "配置目录";
-                                path: root.root-path;
-                                open() => {
-                                    root.open-path(root.root-path);
-                                }
-                            }
-                            PathRow {
-                                label: "工具链配置";
-                                path: root.config-path;
-                                open() => {
-                                    root.open-path(root.config-path);
-                                }
-                            }
-                            PathRow {
-                                label: "流程目录";
-                                path: root.flows-path;
-                                open() => {
-                                    root.open-path(root.flows-path);
-                                }
-                            }
-                            PathRow {
-                                label: "下载缓存";
-                                path: root.downloads-path;
-                                open() => {
-                                    root.open-path(root.downloads-path);
-                                }
-                            }
-                            PathRow {
-                                label: "受管工具链";
-                                path: root.toolchains-path;
-                                open() => {
-                                    root.open-path(root.toolchains-path);
-                                }
-                            }
-                        }
-
-                        // 吸收窗口变高后的剩余空间，避免多余高度被摊到各卡片及其内部
-                        Rectangle {
-                            min-height: 8px;
-                            vertical-stretch: 1;
-                        }
-                    }
+                auto-clear-cache: root.auto-clear-cache;
+                cache-text: root.cache-text;
+                root-path: root.root-path;
+                config-path: root.config-path;
+                flows-path: root.flows-path;
+                downloads-path: root.downloads-path;
+                logs-path: root.logs-path;
+                toolchains-path: root.toolchains-path;
+                health-rows: root.health-rows;
+                health-summary: root.health-summary;
+                health-notice: root.health-notice;
+                health-running: root.health-running;
+                reload => {
+                    root.reload();
+                }
+                clear-cache => {
+                    root.clear-cache();
+                }
+                set-auto-clear(value) => {
+                    root.set-auto-clear(value);
+                }
+                open-path(path) => {
+                    root.open-path(path);
+                }
+                health-check => {
+                    root.health-check();
+                }
+                health-fix(index) => {
+                    root.health-fix(index);
                 }
             }
         }
@@ -1503,619 +621,141 @@ export component AppWindow inherits Window {
     }
 
     // 安装对话框（三步向导）
-    Rectangle {
+    InstallDialog {
         visible: root.dialog-visible;
         width: parent.width;
         height: parent.height;
-        background: #00000055;
-
-        VerticalLayout {
-            x: 0;
-            y: 0;
-            alignment: center;
-            HorizontalLayout {
-                alignment: center;
-                Rectangle {
-                    width: Math.max(380px, Math.min(520px, root.width - 60px));
-                    height: Math.max(400px, Math.min(540px, root.height - 60px));
-                    background: Theme.surface-color;
-                    border-width: 1px;
-                    border-color: Theme.border-color;
-                    border-radius: 10px;
-
-                    VerticalLayout {
-                        padding: 18px;
-                        spacing: 12px;
-
-                        Text {
-                            text: "安装 " + root.dialog-tool-name;
-                            color: Theme.text-color;
-                            font-size: 16px;
-                            font-weight: 600;
-                            vertical-stretch: 0;
-                        }
-
-                        // 步骤指示
-                        HorizontalLayout {
-                            height: 24px;
-                            vertical-stretch: 0;
-                            spacing: 6px;
-
-                            for label[index] in root.dialog-step-labels : HorizontalLayout {
-                                spacing: 6px;
-                                if index > 0 : Rectangle {
-                                    height: 1px;
-                                    horizontal-stretch: 1;
-                                    vertical-stretch: 0;
-                                    cross-axis-self-alignment: center;
-                                    background: index <= root.dialog-step ? Theme.accent-color : Theme.border-color;
-                                }
-                                StepDot {
-                                    index: index;
-                                    active: index == root.dialog-step;
-                                    done: index < root.dialog-step;
-                                    cross-axis-self-alignment: center;
-                                }
-                                Text {
-                                    text: label;
-                                    color: index == root.dialog-step ? Theme.text-color : Theme.muted-color;
-                                    font-size: 12px;
-                                    font-weight: index == root.dialog-step ? 600 : 400;
-                                    vertical-alignment: center;
-                                    horizontal-stretch: 0;
-                                }
-                            }
-                            Rectangle { }
-                        }
-
-                        // 步骤内容
-                        ScrollView {
-                            // 内容高度取自然高度：否则内容会被拉到视口高度，
-                            // 剩余空间被均分到每个子项（标签与控件间出现大缝、下拉框被撑高）。
-                            content-height: content.preferred-height;
-                            content := VerticalLayout {
-                                width: parent.width;
-                                alignment: start;
-                                spacing: 10px;
-
-                                // 第一步：安装配置
-                                if root.dialog-step == 0 : VerticalLayout {
-                                    spacing: 8px;
-
-                                    if root.dialog-show-scope : Text {
-                                        text: "安装方式";
-                                        color: Theme.muted-color;
-                                        font-size: 12px;
-                                        vertical-stretch: 0;
-                                    }
-                                    if root.dialog-show-scope : VerticalLayout {
-                                        spacing: 2px;
-                                        for label[index] in root.dialog-scope-labels : RadioItem {
-                                            text: label;
-                                            selected: root.dialog-scope-index == index;
-                                            picked => {
-                                                root.dialog-select-scope(index);
-                                            }
-                                        }
-                                    }
-
-                                    HorizontalLayout {
-                                        height: 24px;
-                                        vertical-stretch: 0;
-                                        spacing: 8px;
-
-                                        Text {
-                                            text: "版本";
-                                            color: Theme.muted-color;
-                                            font-size: 12px;
-                                            vertical-alignment: center;
-                                            horizontal-stretch: 0;
-                                        }
-                                        if !root.dialog-allow-version : Text {
-                                            text: "最新稳定版";
-                                            color: Theme.text-color;
-                                            font-size: 13px;
-                                            vertical-alignment: center;
-                                        }
-                                        if root.dialog-allow-version && root.dialog-versions-loading : ProgressIndicator {
-                                            width: 14px;
-                                            height: 14px;
-                                            horizontal-stretch: 0;
-                                            vertical-stretch: 0;
-                                            indeterminate: true;
-                                        }
-                                        Rectangle { }
-                                        if root.dialog-allow-version : IconButton {
-                                            kind: 2;
-                                            enabled: !root.dialog-versions-loading;
-                                            clicked => {
-                                                root.dialog-reload-versions();
-                                            }
-                                        }
-                                    }
-
-                                    if root.dialog-allow-version : ComboBox {
-                                        model: root.dialog-version-labels;
-                                        current-index <=> root.dialog-version-index;
-                                        selected(value) => {
-                                            root.dialog-select-version(value);
-                                        }
-                                    }
-                                    if root.dialog-allow-version && root.dialog-version-error != "" : Text {
-                                        text: root.dialog-version-error;
-                                        color: Theme.warning-color;
-                                        font-size: 12px;
-                                        wrap: word-wrap;
-                                        vertical-stretch: 0;
-                                    }
-                                    if root.dialog-allow-version && root.dialog-version-error == "" && !root.dialog-versions-loading : Text {
-                                        text: root.dialog-version-count;
-                                        color: Theme.muted-color;
-                                        font-size: 12px;
-                                        vertical-stretch: 0;
-                                    }
-
-                                    if root.dialog-desktop-visible : CheckBox {
-                                        text: "创建桌面快捷方式";
-                                        checked: root.dialog-desktop-checked;
-                                        toggled => {
-                                            root.dialog-desktop-checked = self.checked;
-                                        }
-                                    }
-                                }
-
-                                // 第二步：镜像配置
-                                if root.dialog-step == 1 : VerticalLayout {
-                                    spacing: 8px;
-
-                                    if root.dialog-show-mirror : Text {
-                                        text: "下载源";
-                                        color: Theme.muted-color;
-                                        font-size: 12px;
-                                        vertical-stretch: 0;
-                                    }
-                                    if root.dialog-show-mirror : ComboBox {
-                                        model: root.dialog-mirror-labels;
-                                        current-index <=> root.dialog-mirror-index;
-                                        selected(value) => {
-                                            root.dialog-select-mirror(value);
-                                        }
-                                    }
-                                    if root.dialog-custom-visible : LineEdit {
-                                        text <=> root.dialog-custom-url;
-                                        placeholder-text: "https://mirror.example.com/";
-                                        edited(value) => {
-                                            root.dialog-custom-url-edited(value);
-                                        }
-                                    }
-                                    if root.dialog-custom-visible && root.dialog-custom-error != "" : Text {
-                                        text: root.dialog-custom-error;
-                                        color: Theme.danger-color;
-                                        font-size: 12px;
-                                        wrap: word-wrap;
-                                        vertical-stretch: 0;
-                                    }
-
-                                    if root.dialog-package-visible && root.dialog-show-mirror : Rectangle {
-                                        height: 6px;
-                                        vertical-stretch: 0;
-                                    }
-                                    if root.dialog-package-visible : Text {
-                                        text: "包管理器软件源";
-                                        color: Theme.muted-color;
-                                        font-size: 12px;
-                                        vertical-stretch: 0;
-                                    }
-                                    if root.dialog-package-visible : ComboBox {
-                                        model: root.dialog-package-labels;
-                                        current-index <=> root.dialog-package-index;
-                                        selected(value) => {
-                                            root.dialog-select-package(value);
-                                        }
-                                    }
-                                }
-
-                                // 第三步：扩展选项
-                                if root.dialog-step == 2 : VerticalLayout {
-                                    spacing: 6px;
-
-                                    for row in root.dialog-dependencies : Rectangle {
-                                        height: row.kind == 0 || row.kind == 5 ? 28px : row.kind == 2 ? 34px : row.kind == 3 ? 18px : 22px;
-                                        background: transparent;
-
-                                        HorizontalLayout {
-                                            padding-left: row.kind == 0 ? 0px : 28px;
-                                            spacing: 8px;
-
-                                            if row.kind == 0 : CheckBox {
-                                                text: "同时安装 " + row.label;
-                                                checked: row.checked;
-                                                toggled => {
-                                                    root.dialog-toggle-dependency(row.dep-index, self.checked);
-                                                }
-                                            }
-                                            if row.kind == 1 : Text {
-                                                text: row.label;
-                                                color: Theme.muted-color;
-                                                font-size: 12px;
-                                                vertical-alignment: center;
-                                                horizontal-stretch: 0;
-                                            }
-                                            if row.kind == 1 && row.loading : ProgressIndicator {
-                                                width: 12px;
-                                                height: 12px;
-                                                horizontal-stretch: 0;
-                                                vertical-stretch: 0;
-                                                cross-axis-self-alignment: center;
-                                                indeterminate: true;
-                                            }
-                                            if row.kind == 2 : ComboBox {
-                                                model: row.version-labels;
-                                                current-index: row.version-index;
-                                                horizontal-stretch: 1;
-                                                selected(value) => {
-                                                    root.dialog-select-dependency-version(row.dep-index, value);
-                                                }
-                                            }
-                                            if row.kind == 3 : Text {
-                                                text: row.label;
-                                                color: Theme.warning-color;
-                                                font-size: 12px;
-                                                vertical-alignment: center;
-                                            }
-                                            if row.kind == 4 : Text {
-                                                text: row.label;
-                                                color: Theme.muted-color;
-                                                font-size: 12px;
-                                                vertical-alignment: center;
-                                                horizontal-stretch: 0;
-                                            }
-                                            if row.kind == 5 : CheckBox {
-                                                text: row.label;
-                                                checked: row.checked;
-                                                toggled => {
-                                                    root.dialog-toggle-dependency-extension(row.dep-index, row.ext-index, self.checked);
-                                                }
-                                            }
-                                            Rectangle { }
-                                        }
-                                    }
-
-                                    if root.dialog-addon-labels.length > 0 : Text {
-                                        text: "可选组件";
-                                        color: Theme.muted-color;
-                                        font-size: 12px;
-                                        vertical-stretch: 0;
-                                    }
-                                    for label[index] in root.dialog-addon-labels : CheckBox {
-                                        text: label;
-                                        checked: root.dialog-addon-checked[index];
-                                        toggled => {
-                                            root.dialog-toggle-addon(index, self.checked);
-                                        }
-                                    }
-
-                                    if root.dialog-editor-visible : Text {
-                                        text: "编辑器";
-                                        color: Theme.muted-color;
-                                        font-size: 12px;
-                                        vertical-stretch: 0;
-                                    }
-                                    if root.dialog-editor-visible : ComboBox {
-                                        model: root.dialog-editor-labels;
-                                        current-index <=> root.dialog-editor-index;
-                                        selected(value) => {
-                                            root.dialog-select-editor(value);
-                                        }
-                                    }
-                                    if root.dialog-editor-visible && root.dialog-editor-warning != "" : Text {
-                                        text: root.dialog-editor-warning;
-                                        color: Theme.warning-color;
-                                        font-size: 12px;
-                                        wrap: word-wrap;
-                                        vertical-stretch: 0;
-                                    }
-                                    if root.dialog-editor-visible && root.dialog-editor-extension-labels.length > 0 : Text {
-                                        text: root.dialog-editor-extension-title;
-                                        color: Theme.muted-color;
-                                        font-size: 12px;
-                                        vertical-stretch: 0;
-                                    }
-                                    if root.dialog-editor-visible : VerticalLayout {
-                                        spacing: 4px;
-                                        for label[index] in root.dialog-editor-extension-labels : CheckBox {
-                                            text: label;
-                                            checked: root.dialog-editor-extension-checked[index];
-                                            toggled => {
-                                                root.dialog-toggle-editor-extension(index, self.checked);
-                                            }
-                                        }
-                                    }
-
-                                    if root.dialog-extension-labels.length > 0 : Text {
-                                        text: root.dialog-extension-title;
-                                        color: Theme.muted-color;
-                                        font-size: 12px;
-                                        vertical-stretch: 0;
-                                    }
-                                    for label[index] in root.dialog-extension-labels : CheckBox {
-                                        text: label;
-                                        checked: root.dialog-extension-checked[index];
-                                        toggled => {
-                                            root.dialog-toggle-extension(index, self.checked);
-                                        }
-                                    }
-                                }
-
-                                Rectangle {
-                                    height: 4px;
-                                    vertical-stretch: 0;
-                                }
-                            }
-                        }
-
-                        HorizontalLayout {
-                            spacing: 8px;
-                            vertical-stretch: 0;
-                            Button {
-                                text: "取消";
-                                clicked => {
-                                    root.dialog-cancel();
-                                }
-                            }
-                            Rectangle { }
-                            if root.dialog-step > 0 : Button {
-                                text: "上一步";
-                                clicked => {
-                                    root.dialog-previous();
-                                }
-                            }
-                            PrimaryButton {
-                                text: root.dialog-step == root.dialog-step-labels.length - 1 ? "开始安装" : "下一步";
-                                clicked => {
-                                    if root.dialog-step == root.dialog-step-labels.length - 1 {
-                                        root.dialog-confirm();
-                                    } else {
-                                        root.dialog-next();
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        dialog-tool-name: root.dialog-tool-name;
+        dialog-step: root.dialog-step;
+        dialog-step-labels: root.dialog-step-labels;
+        dialog-show-scope: root.dialog-show-scope;
+        dialog-scope-labels: root.dialog-scope-labels;
+        dialog-scope-index: root.dialog-scope-index;
+        dialog-allow-version: root.dialog-allow-version;
+        dialog-version-labels: root.dialog-version-labels;
+        dialog-version-index <=> root.dialog-version-index;
+        dialog-versions-loading: root.dialog-versions-loading;
+        dialog-version-error: root.dialog-version-error;
+        dialog-version-count: root.dialog-version-count;
+        dialog-desktop-visible: root.dialog-desktop-visible;
+        dialog-desktop-checked <=> root.dialog-desktop-checked;
+        dialog-show-mirror: root.dialog-show-mirror;
+        dialog-mirror-labels: root.dialog-mirror-labels;
+        dialog-mirror-index <=> root.dialog-mirror-index;
+        dialog-custom-visible: root.dialog-custom-visible;
+        dialog-custom-url <=> root.dialog-custom-url;
+        dialog-custom-error: root.dialog-custom-error;
+        dialog-package-visible: root.dialog-package-visible;
+        dialog-package-labels: root.dialog-package-labels;
+        dialog-package-index <=> root.dialog-package-index;
+        dialog-dependencies: root.dialog-dependencies;
+        dialog-addon-labels: root.dialog-addon-labels;
+        dialog-addon-checked: root.dialog-addon-checked;
+        dialog-editor-visible: root.dialog-editor-visible;
+        dialog-editor-labels: root.dialog-editor-labels;
+        dialog-editor-index <=> root.dialog-editor-index;
+        dialog-editor-warning: root.dialog-editor-warning;
+        dialog-editor-extension-title: root.dialog-editor-extension-title;
+        dialog-editor-extension-labels: root.dialog-editor-extension-labels;
+        dialog-editor-extension-checked: root.dialog-editor-extension-checked;
+        dialog-extension-title: root.dialog-extension-title;
+        dialog-extension-labels: root.dialog-extension-labels;
+        dialog-extension-checked: root.dialog-extension-checked;
+        dialog-cancel => {
+            root.dialog-cancel();
+        }
+        dialog-previous => {
+            root.dialog-previous();
+        }
+        dialog-next => {
+            root.dialog-next();
+        }
+        dialog-confirm => {
+            root.dialog-confirm();
+        }
+        dialog-select-scope(index) => {
+            root.dialog-select-scope(index);
+        }
+        dialog-select-version(label) => {
+            root.dialog-select-version(label);
+        }
+        dialog-reload-versions => {
+            root.dialog-reload-versions();
+        }
+        dialog-select-mirror(label) => {
+            root.dialog-select-mirror(label);
+        }
+        dialog-select-package(label) => {
+            root.dialog-select-package(label);
+        }
+        dialog-custom-url-edited(value) => {
+            root.dialog-custom-url-edited(value);
+        }
+        dialog-toggle-dependency(index, checked) => {
+            root.dialog-toggle-dependency(index, checked);
+        }
+        dialog-select-dependency-version(dependency, label) => {
+            root.dialog-select-dependency-version(dependency, label);
+        }
+        dialog-toggle-dependency-extension(dependency, extension, checked) => {
+            root.dialog-toggle-dependency-extension(dependency, extension, checked);
+        }
+        dialog-toggle-addon(index, checked) => {
+            root.dialog-toggle-addon(index, checked);
+        }
+        dialog-select-editor(label) => {
+            root.dialog-select-editor(label);
+        }
+        dialog-toggle-editor-extension(index, checked) => {
+            root.dialog-toggle-editor-extension(index, checked);
+        }
+        dialog-toggle-extension(index, checked) => {
+            root.dialog-toggle-extension(index, checked);
         }
     }
-
-    // 卸载/删除确认
-    Rectangle {
+    // 卸载 / 删除确认
+    ConfirmDialog {
         visible: root.confirm-visible;
         width: parent.width;
         height: parent.height;
-        background: #00000055;
-
-        VerticalLayout {
-            alignment: center;
-            HorizontalLayout {
-                alignment: center;
-                Rectangle {
-                    width: 420px;
-                    height: 200px;
-                    background: Theme.surface-color;
-                    border-width: 1px;
-                    border-color: Theme.border-color;
-                    border-radius: 10px;
-
-                    VerticalLayout {
-                        padding: 18px;
-                        spacing: 10px;
-
-                        Text {
-                            text: root.confirm-title;
-                            color: Theme.text-color;
-                            font-size: 16px;
-                            font-weight: 600;
-                        }
-                        Text {
-                            text: root.confirm-text;
-                            color: Theme.muted-color;
-                            font-size: 13px;
-                            wrap: word-wrap;
-                        }
-                        Rectangle { }
-                        HorizontalLayout {
-                            spacing: 8px;
-                            Rectangle { }
-                            Button {
-                                text: "取消";
-                                clicked => {
-                                    root.confirm-cancel();
-                                }
-                            }
-                            PrimaryButton {
-                                text: "卸载";
-                                clicked => {
-                                    root.confirm-accept();
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        confirm-title: root.confirm-title;
+        confirm-text: root.confirm-text;
+        accept => {
+            root.confirm-accept();
+        }
+        cancel => {
+            root.confirm-cancel();
         }
     }
 
     // 任务中心
-    Rectangle {
+    TaskCenter {
         visible: root.tasks-visible;
         width: parent.width;
         height: parent.height;
-        background: #00000055;
-
-        VerticalLayout {
-            alignment: center;
-            HorizontalLayout {
-                alignment: center;
-                Rectangle {
-                    width: 860px;
-                    height: 520px;
-                    background: Theme.surface-color;
-                    border-width: 1px;
-                    border-color: Theme.border-color;
-                    border-radius: 10px;
-
-                    VerticalLayout {
-                        padding: 16px;
-                        spacing: 10px;
-
-                        HorizontalLayout {
-                            spacing: 14px;
-
-                            VerticalLayout {
-                                width: 280px;
-                                spacing: 6px;
-
-                                HorizontalLayout {
-                                    height: 28px;
-                                    vertical-stretch: 0;
-                                    spacing: 8px;
-                                    Text {
-                                        text: "任务列表";
-                                        color: Theme.text-color;
-                                        font-size: 13px;
-                                        font-weight: 600;
-                                        vertical-alignment: center;
-                                        horizontal-stretch: 0;
-                                    }
-                                    Rectangle { }
-                                    IconButton {
-                                        kind: 1;
-                                        clicked => {
-                                            root.clear-finished();
-                                        }
-                                    }
-                                }
-
-                                Rectangle { height: 1px; background: Theme.border-color; }
-
-                                if root.tasks.length == 0 : Text {
-                                    text: "暂无后台任务";
-                                    color: Theme.muted-color;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-
-                                ListView {
-                                    for task in root.tasks: Rectangle {
-                                        height: 62px;
-                                        background: task.id == root.selected-task-id ? Theme.surface-muted : transparent;
-                                        border-radius: 6px;
-
-                                        VerticalLayout {
-                                            padding: 8px;
-                                            spacing: 3px;
-                                            Text {
-                                                text: task.title;
-                                                color: Theme.text-color;
-                                                font-size: 13px;
-                                                overflow: elide;
-                                            }
-                                            Text {
-                                                text: task.status == 0 ? "排队中" : task.status == 1 ? "执行中" : task.status == 2 ? "已完成" : task.status == 3 ? "失败" : "已取消";
-                                                color: task.status == 3 ? Theme.danger-color : task.status == 2 ? Theme.success-color : Theme.muted-color;
-                                                font-size: 12px;
-                                            }
-                                            if task.active : ProgressIndicator {
-                                                progress: task.progress;
-                                            }
-                                        }
-
-                                        TouchArea {
-                                            clicked => {
-                                                root.select-task(task.id);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-
-                            Rectangle { width: 1px; background: Theme.border-color; }
-
-                            VerticalLayout {
-                                spacing: 8px;
-
-                                HorizontalLayout {
-                                    spacing: 8px;
-                                    Text {
-                                        text: root.selected-task-title;
-                                        color: Theme.text-color;
-                                        font-size: 14px;
-                                        font-weight: 600;
-                                        overflow: elide;
-                                        vertical-alignment: center;
-                                    }
-                                    Rectangle { }
-                                    if root.selected-task-active : Button {
-                                        text: "取消";
-                                        clicked => {
-                                            root.cancel-task(root.selected-task-id);
-                                        }
-                                    }
-                                }
-
-                                Text {
-                                    text: root.selected-task-message;
-                                    color: Theme.muted-color;
-                                    font-size: 12px;
-                                    overflow: elide;
-                                }
-
-                                Rectangle { height: 1px; background: Theme.border-color; }
-
-                                if root.selected-task-logs.length == 0 : Text {
-                                    text: "暂无日志";
-                                    color: Theme.muted-color;
-                                    horizontal-alignment: center;
-                                    vertical-alignment: center;
-                                }
-
-                                ListView {
-                                    for entry in root.selected-task-logs: HorizontalLayout {
-                                        height: 20px;
-                                        spacing: 10px;
-                                        Text {
-                                            text: entry.time;
-                                            color: Theme.muted-color;
-                                            font-size: 12px;
-                                            width: 64px;
-                                            vertical-alignment: center;
-                                        }
-                                        Text {
-                                            text: entry.message;
-                                            color: entry.level == 3 ? Theme.danger-color : entry.level == 2 ? Theme.warning-color : entry.level == 1 ? Theme.success-color : Theme.text-color;
-                                            font-size: 12px;
-                                            overflow: elide;
-                                            vertical-alignment: center;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-
-                        HorizontalLayout {
-                            height: 32px;
-                            vertical-stretch: 0;
-                            Rectangle { }
-                            Button {
-                                text: "关闭";
-                                clicked => {
-                                    root.tasks-visible = false;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+        tasks: root.tasks;
+        selected-task-id: root.selected-task-id;
+        selected-task-title: root.selected-task-title;
+        selected-task-message: root.selected-task-message;
+        selected-task-active: root.selected-task-active;
+        selected-task-retryable: root.selected-task-retryable;
+        selected-task-can-switch-source: root.selected-task-can-switch-source;
+        selected-task-logs: root.selected-task-logs;
+        close => {
+            root.tasks-visible = false;
+        }
+        clear-finished => {
+            root.clear-finished();
+        }
+        select-task(id) => {
+            root.select-task(id);
+        }
+        retry-task(id, mode) => {
+            root.retry-task(id, mode);
+        }
+        cancel-task(id) => {
+            root.cancel-task(id);
         }
     }
 }
+

@@ -7,16 +7,17 @@ use crate::addons;
 use crate::detection::{ToolDetector, expand_file_pattern};
 use crate::extensions;
 use crate::models::{
-    ConfigFileSpec, InstallMode, InstallScope, MirrorOption, PackageSource, ToolDefinition,
-    render_template, version_variables,
+    ChecksumConfig, ConfigFileSpec, InstallMode, InstallScope, MirrorOption, PackageSource,
+    ToolDefinition, render_template, version_variables,
 };
 use crate::shortcut;
-use crate::tasks::{TaskContext, TaskError};
+use crate::tasks::{ErrorKind, TaskContext, TaskError};
 use crate::version::VersionResolver;
 use crate::win::archive;
 use crate::win::download::DownloadClient;
 use crate::win::elevation;
 use crate::win::env;
+use crate::win::hash;
 use crate::win::junction;
 use crate::win::path_utils;
 use crate::win::paths::DataPaths;
@@ -30,6 +31,8 @@ pub struct InstallRequest<'a> {
     pub version: Option<String>,
     /// 版本目录携带的精确下载地址（无模板工具使用）。
     pub download_url: Option<String>,
+    /// 自定义镜像地址；仅 `mirror_id` 为 `custom` 时使用。
+    pub mirror_url: Option<String>,
     /// 安装后写入的包管理器软件源；为空表示不配置。
     pub package_source: Option<PackageSource>,
     /// 安装完成后需要额外安装的扩展标识。
@@ -47,6 +50,16 @@ pub struct InstallRequest<'a> {
 struct Artifact {
     url: String,
     file_name: String,
+    sha256: Option<String>,
+    checksum_url: Option<String>,
+    checksum_file: Option<String>,
+}
+
+/// 某个下载源准备好的版本与安装包。
+struct PreparedArtifact {
+    mirror: MirrorOption,
+    version: String,
+    installer: Option<PathBuf>,
 }
 
 pub struct InstallService;
@@ -71,103 +84,64 @@ impl InstallService {
     ) -> Result<String, TaskError> {
         let tool = request.tool;
         let scope = request.scope;
-        let mirror = mirror_for(tool, &request.mirror_id);
 
         context.log(format!("开始安装 {}（{}）", tool.name, scope.label()));
         context.progress(Some(0.0), Some("解析版本"));
 
-        let action = tool
-            .install_for(scope)
-            .ok_or_else(|| TaskError::failed(format!("{} 未配置{}安装方式", tool.name, scope.label())))?;
+        let action = tool.install_for(scope).ok_or_else(|| {
+            TaskError::failed(format!("{} 未配置{}安装方式", tool.name, scope.label()))
+        })?;
 
         // npm 全局安装没有独立安装包，直接跳过下载阶段。
         let package_install =
             action.mode == InstallMode::Manager && action.manager.as_deref() == Some("npm");
 
-        let mut resolved_url = request.download_url.clone();
-        let version = match request.version.as_deref().map(str::trim) {
-            Some(requested) if !requested.is_empty() => {
-                context.log(format!("使用指定版本 {requested}"));
-                requested.to_string()
-            }
-            _ => {
-                let resolver = VersionResolver::new(downloads);
-                let resolved = resolver
-                    .resolve(tool, &mirror.id, &mirror.base_url)
-                    .await
-                    .map_err(TaskError::failed)?;
-                if resolved_url.is_none() {
-                    resolved_url = resolved.download_url.clone();
-                }
-                if resolved.from_fallback {
-                    context.warning(format!(
-                        "{}，使用内置版本 {}",
-                        resolved.note.as_deref().unwrap_or("无法获取在线版本"),
-                        resolved.version
-                    ));
-                } else {
-                    context.log(format!("镜像解析到版本 {}", resolved.version));
-                }
-                resolved.version
-            }
-        };
+        let candidates = mirror_candidates(tool, &request.mirror_id, request.mirror_url.as_deref());
+        let mut prepared: Option<PreparedArtifact> = None;
+        let mut last_error: Option<TaskError> = None;
 
-        let mut installer_path: Option<PathBuf> = None;
-        if package_install {
-            context.log("使用 npm 全局安装，跳过下载");
-        } else {
-            let artifact = match resolved_url {
-                Some(url) => artifact_from_url(&url),
-                None => match build_artifact(tool, scope, &mirror, &version) {
-                    Ok(artifact) => artifact,
-                    Err(error) => {
-                        let url = lookup_download_url(downloads, tool, &mirror, &version).await;
-                        match url {
-                            Some(url) => artifact_from_url(&url),
-                            None => return Err(error),
-                        }
-                    }
-                },
-            };
-            context.log(format!("下载地址：{}", artifact.url));
-            context.log(format!("镜像源：{}", mirror.name));
-
-            let destination = DataPaths::downloads_dir().join(&artifact.file_name);
-            context.progress(Some(0.02), Some(&format!("下载 {}", artifact.file_name)));
-
-            let cancel_flag = context.cancel_flag();
-            let progress_context = context.clone();
-            let reporter = std::sync::Arc::new(move |received: u64, total: Option<u64>| {
-                match total.filter(|value| *value > 0) {
-                    Some(total) => progress_context.progress(
-                        Some(0.05 + 0.7 * (received as f64 / total as f64)),
-                        Some(&format!(
-                            "下载中 {} / {}",
-                            format_bytes(received),
-                            format_bytes(total)
-                        )),
-                    ),
-                    None => progress_context.progress(
-                        None,
-                        Some(&format!("下载中 {}", format_bytes(received))),
-                    ),
-                }
-            });
-
-            downloads
-                .download(
-                    &artifact.url,
-                    &destination,
-                    Some(reporter),
-                    Some(cancel_flag),
-                    Duration::from_secs(1800),
-                )
-                .await
-                .map_err(TaskError::from)?;
-            context.success(format!("下载完成：{}", destination.display()));
+        for (index, mirror) in candidates.iter().enumerate() {
             context.check_canceled()?;
-            installer_path = Some(destination);
+            if index > 0 {
+                context.warning(format!("切换下载源：{}", mirror.name));
+            }
+            // 版本列表给出的精确地址只对首选下载源有效，切源后按模板重建。
+            let download_url = if index == 0 {
+                request.download_url.clone()
+            } else {
+                None
+            };
+            match prepare_artifact(
+                downloads,
+                tool,
+                scope,
+                mirror,
+                request.version.as_deref(),
+                download_url,
+                package_install,
+                context,
+            )
+            .await
+            {
+                Ok(value) => {
+                    prepared = Some(value);
+                    break;
+                }
+                Err(error) if error.canceled || context.is_canceled() => return Err(error),
+                Err(error) => {
+                    context.warning(format!("下载源 {} 失败：{error}", mirror.name));
+                    last_error = Some(error);
+                }
+            }
         }
+
+        let Some(prepared) = prepared else {
+            return Err(last_error
+                .unwrap_or_else(|| TaskError::new(ErrorKind::Network, "没有可用的下载源")));
+        };
+        let mirror = prepared.mirror;
+        let version = prepared.version;
+        let installer_path = prepared.installer;
 
         match action.mode {
             InstallMode::Portable => {
@@ -183,8 +157,14 @@ impl InstallService {
                 run_installer(&request, &mirror, &version, installer, context).await?;
             }
             InstallMode::Manager => {
-                install_with_manager(&request, &mirror, &version, installer_path.as_deref(), context)
-                    .await?;
+                install_with_manager(
+                    &request,
+                    &mirror,
+                    &version,
+                    installer_path.as_deref(),
+                    context,
+                )
+                .await?;
             }
         }
 
@@ -230,18 +210,16 @@ impl InstallService {
             create_shortcuts(&request, context).await;
         }
 
-        let installed_version = if matches!(
-            action.mode,
-            InstallMode::Installer | InstallMode::Manager
-        ) {
-            let info = ToolDetector::detect(tool).await;
-            match info.version.filter(|value| !value.is_empty()) {
-                Some(version) => version,
-                None => version.clone(),
-            }
-        } else {
-            version.clone()
-        };
+        let installed_version =
+            if matches!(action.mode, InstallMode::Installer | InstallMode::Manager) {
+                let info = ToolDetector::detect(tool).await;
+                match info.version.filter(|value| !value.is_empty()) {
+                    Some(version) => version,
+                    None => version.clone(),
+                }
+            } else {
+                version.clone()
+            };
 
         context.progress(Some(1.0), Some("安装完成"));
         context.success(format!("{} 安装流程结束", tool.name));
@@ -350,19 +328,334 @@ fn mirror_for(tool: &ToolDefinition, mirror_id: &str) -> MirrorOption {
         .unwrap_or_else(|| tool.default_mirror())
 }
 
+/// 下载源候选：首选用户指定的镜像，失败后按配置顺序回退。
+fn mirror_candidates(
+    tool: &ToolDefinition,
+    mirror_id: &str,
+    mirror_url: Option<&str>,
+) -> Vec<MirrorOption> {
+    let custom_url = mirror_url.map(str::trim).filter(|value| !value.is_empty());
+    let selected = match custom_url {
+        Some(url) if mirror_id == "custom" => MirrorOption {
+            id: "custom".to_string(),
+            name: "自定义镜像".to_string(),
+            base_url: url.to_string(),
+            note: None,
+            artifacts: Vec::new(),
+        },
+        _ => mirror_for(tool, mirror_id),
+    };
+
+    let mut candidates = vec![selected];
+    for mirror in &tool.mirrors {
+        if !candidates
+            .iter()
+            .any(|item| item.base_url.eq_ignore_ascii_case(&mirror.base_url))
+        {
+            candidates.push(mirror.clone());
+        }
+    }
+    candidates
+}
+
+/// 在当前下载源上解析版本、生成地址、下载并校验；失败由调用方切换下一个源。
+#[allow(clippy::too_many_arguments)]
+async fn prepare_artifact(
+    downloads: &DownloadClient,
+    tool: &ToolDefinition,
+    scope: InstallScope,
+    mirror: &MirrorOption,
+    requested_version: Option<&str>,
+    download_url: Option<String>,
+    skip_download: bool,
+    context: &TaskContext,
+) -> Result<PreparedArtifact, TaskError> {
+    context.log(format!("使用下载源 {}", mirror.name));
+    let mut download_url = download_url;
+    let version = match requested_version
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(requested) => {
+            context.log(format!("使用指定版本 {requested}"));
+            requested.to_string()
+        }
+        None => {
+            let resolver = VersionResolver::new(downloads);
+            let resolved = resolver
+                .resolve(tool, &mirror.id, &mirror.base_url)
+                .await
+                .map_err(TaskError::failed)?;
+            if download_url.is_none() {
+                download_url = resolved.download_url.clone();
+            }
+            if resolved.from_fallback {
+                context.warning(format!(
+                    "{}，使用内置版本 {}",
+                    resolved.note.as_deref().unwrap_or("无法获取在线版本"),
+                    resolved.version
+                ));
+            } else {
+                context.log(format!("镜像解析到版本 {}", resolved.version));
+            }
+            resolved.version
+        }
+    };
+
+    if skip_download {
+        context.log("使用 npm 全局安装，跳过下载");
+        return Ok(PreparedArtifact {
+            mirror: mirror.clone(),
+            version,
+            installer: None,
+        });
+    }
+
+    let mut artifact = match download_url {
+        Some(url) => artifact_from_url(&url),
+        None => match build_artifact(tool, scope, mirror, &version) {
+            Ok(artifact) => artifact,
+            Err(error) => {
+                let url = lookup_download_url(downloads, tool, mirror, &version).await;
+                match url {
+                    Some(url) => artifact_from_url(&url),
+                    None => return Err(error),
+                }
+            }
+        },
+    };
+    apply_checksum(&mut artifact, tool, scope, mirror, &version)?;
+
+    context.log(format!("下载地址：{}", artifact.url));
+    context.log(format!("镜像源：{}", mirror.name));
+
+    let destination = DataPaths::downloads_dir().join(&artifact.file_name);
+    let expected = expected_sha256(downloads, &artifact, context).await?;
+
+    let reused = if destination.is_file() {
+        match expected.as_deref() {
+            Some(expected) => {
+                context.log(format!("检查下载缓存：{}", destination.display()));
+                match cached_file_matches(&destination, expected).await {
+                    Ok(true) => {
+                        let part = PathBuf::from(format!("{}.part", destination.display()));
+                        let marker = PathBuf::from(format!("{}.part.url", destination.display()));
+                        let _ = tokio::fs::remove_file(&part).await;
+                        let _ = tokio::fs::remove_file(&marker).await;
+                        context.success(format!(
+                            "复用下载缓存：{}（{}）",
+                            destination.display(),
+                            format_bytes(
+                                tokio::fs::metadata(&destination)
+                                    .await
+                                    .map(|metadata| metadata.len())
+                                    .unwrap_or(0)
+                            )
+                        ));
+                        true
+                    }
+                    Ok(false) => {
+                        context.warning("缓存文件 SHA-256 不匹配，重新下载");
+                        let _ = tokio::fs::remove_file(&destination).await;
+                        false
+                    }
+                    Err(error) => {
+                        context.warning(format!("缓存文件读取失败：{error}，重新下载"));
+                        let _ = tokio::fs::remove_file(&destination).await;
+                        false
+                    }
+                }
+            }
+            None => {
+                context.log("未配置 SHA-256 校验，不复用下载缓存");
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    if !reused {
+        context.progress(Some(0.02), Some(&format!("下载 {}", artifact.file_name)));
+
+        let cancel_flag = context.cancel_flag();
+        let progress_context = context.clone();
+        let reporter = std::sync::Arc::new(move |received: u64, total: Option<u64>| {
+            match total.filter(|value| *value > 0) {
+                Some(total) => progress_context.progress(
+                    Some(0.05 + 0.7 * (received as f64 / total as f64)),
+                    Some(&format!(
+                        "下载中 {} / {}",
+                        format_bytes(received),
+                        format_bytes(total)
+                    )),
+                ),
+                None => progress_context
+                    .progress(None, Some(&format!("下载中 {}", format_bytes(received)))),
+            }
+        });
+
+        downloads
+            .download(
+                &artifact.url,
+                &destination,
+                Some(reporter),
+                Some(cancel_flag),
+                Duration::from_secs(1800),
+            )
+            .await
+            .map_err(TaskError::from)?;
+        context.success(format!("下载完成：{}", destination.display()));
+        context.check_canceled()?;
+        if let Some(expected) = expected.as_deref() {
+            verify_file(&destination, expected, context).await?;
+        }
+    }
+
+    Ok(PreparedArtifact {
+        mirror: mirror.clone(),
+        version,
+        installer: Some(destination),
+    })
+}
+
+/// 把 YAML 中的校验配置渲染为具体值；镜像级安装包配置优先于工具级配置。
+fn apply_checksum(
+    artifact: &mut Artifact,
+    tool: &ToolDefinition,
+    scope: InstallScope,
+    mirror: &MirrorOption,
+    version: &str,
+) -> Result<(), TaskError> {
+    let (sha256_template, checksums) = artifact_checksum_config(tool, scope, mirror);
+    let mut variables = install_variables(tool, &mirror.base_url, version, "", None);
+    variables.push(("fileName".to_string(), artifact.file_name.clone()));
+
+    if let Some(template) = sha256_template {
+        let value = render_template(template, &variables)
+            .map_err(TaskError::failed)?
+            .trim()
+            .to_lowercase();
+        if !value.is_empty() {
+            artifact.sha256 = Some(value);
+        }
+    }
+
+    if let Some(config) = checksums {
+        let url = render_template(&config.url, &variables).map_err(TaskError::failed)?;
+        artifact.checksum_url = Some(url);
+        artifact.checksum_file = match config
+            .file
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        {
+            Some(template) => {
+                Some(render_template(template, &variables).map_err(TaskError::failed)?)
+            }
+            None => Some(artifact.file_name.clone()),
+        };
+    }
+
+    Ok(())
+}
+
+fn artifact_checksum_config<'a>(
+    tool: &'a ToolDefinition,
+    scope: InstallScope,
+    mirror: &'a MirrorOption,
+) -> (Option<&'a str>, Option<&'a ChecksumConfig>) {
+    let base = tool.artifact_for(scope);
+    let over = mirror
+        .artifacts
+        .iter()
+        .find(|(item, _)| *item == scope)
+        .map(|(_, artifact)| artifact);
+    let sha256 = over
+        .and_then(|artifact| artifact.sha256.as_deref())
+        .or_else(|| base.and_then(|artifact| artifact.sha256.as_deref()));
+    let checksums = over
+        .and_then(|artifact| artifact.checksums.as_ref())
+        .or_else(|| base.and_then(|artifact| artifact.checksums.as_ref()));
+    (sha256, checksums)
+}
+
+/// 解析期望的 SHA-256：优先使用直接配置的哈希，其次读取校验文件。
+async fn expected_sha256(
+    downloads: &DownloadClient,
+    artifact: &Artifact,
+    context: &TaskContext,
+) -> Result<Option<String>, TaskError> {
+    if let Some(value) = artifact.sha256.as_deref().filter(|value| !value.is_empty()) {
+        return Ok(Some(value.to_string()));
+    }
+    let Some(url) = artifact.checksum_url.as_deref() else {
+        context.log("未配置 SHA-256 校验，跳过完整性校验");
+        return Ok(None);
+    };
+
+    context.log(format!("获取校验文件：{url}"));
+    let text = downloads
+        .get_string(url, Duration::from_secs(30))
+        .await
+        .map_err(|error| {
+            let mut task_error = TaskError::from(error);
+            task_error.message = format!("校验文件获取失败：{}", task_error.message);
+            task_error
+        })?;
+    let name = artifact
+        .checksum_file
+        .as_deref()
+        .unwrap_or(&artifact.file_name);
+    match hash::find_sha256(&text, name) {
+        Some(value) => Ok(Some(value)),
+        None => Err(TaskError::new(
+            ErrorKind::Integrity,
+            format!("校验文件中没有 {name} 的 SHA-256"),
+        )),
+    }
+}
+
+async fn cached_file_matches(path: &Path, expected: &str) -> Result<bool, hash::HashError> {
+    let actual = hash::sha256_file(path).await?;
+    Ok(actual.eq_ignore_ascii_case(expected))
+}
+
+/// 校验下载产物；不匹配时删除文件，交给上层切换下载源重试。
+async fn verify_file(path: &Path, expected: &str, context: &TaskContext) -> Result<(), TaskError> {
+    context.log(format!("校验 SHA-256：{expected}"));
+    let actual = hash::sha256_file(path)
+        .await
+        .map_err(|error| TaskError::failed(format!("计算 SHA-256 失败：{error}")))?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        let _ = tokio::fs::remove_file(path).await;
+        return Err(TaskError::new(
+            ErrorKind::Integrity,
+            format!(
+                "SHA-256 校验失败（期望 {expected}，实际 {actual}），已删除下载文件；请更换下载源重试"
+            ),
+        ));
+    }
+    context.success("SHA-256 校验通过");
+    Ok(())
+}
+
 fn artifact_from_url(url: &str) -> Artifact {
     let name = reqwest::Url::parse(url)
         .ok()
         .and_then(|parsed| {
             parsed
                 .path_segments()
-                .and_then(|segments| segments.filter(|item| !item.is_empty()).next_back())
+                .and_then(|segments| segments.rev().find(|item| !item.is_empty()))
                 .map(str::to_string)
         })
         .unwrap_or_else(|| "download.bin".to_string());
     Artifact {
         url: url.to_string(),
         file_name: name,
+        sha256: None,
+        checksum_url: None,
+        checksum_file: None,
     }
 }
 
@@ -413,7 +706,13 @@ fn build_artifact(
     variables.push(("fileName".to_string(), file_name.clone()));
     let url = render_template(&url_template, &variables).map_err(TaskError::failed)?;
 
-    Ok(Artifact { url, file_name })
+    Ok(Artifact {
+        url,
+        file_name,
+        sha256: None,
+        checksum_url: None,
+        checksum_file: None,
+    })
 }
 
 async fn lookup_download_url(
@@ -435,6 +734,19 @@ async fn lookup_download_url(
         .and_then(|entry| entry.download_url)
 }
 
+/// 便携式安装的旧状态，失败时用于回滚。
+struct PortableRollback {
+    staging: PathBuf,
+    backup: PathBuf,
+    version_dir: PathBuf,
+    current_path: PathBuf,
+    current_file: PathBuf,
+    previous_target: Option<PathBuf>,
+    previous_version: Option<String>,
+    previous_path: String,
+    previous_env: Vec<(String, Option<String>)>,
+}
+
 async fn install_portable(
     request: &InstallRequest<'_>,
     mirror: &MirrorOption,
@@ -446,45 +758,111 @@ async fn install_portable(
     let tool_dir = DataPaths::toolchains_dir().join(&tool.id);
     std::fs::create_dir_all(&tool_dir)?;
 
-    let staging = tool_dir.join(format!(".staging_{}", millis()));
-    if staging.exists() {
-        let _ = std::fs::remove_dir_all(&staging);
-    }
-
-    context.progress(Some(0.8), Some("解压安装包"));
-    context.log(format!("解压到 {}", staging.display()));
-    let root = archive::extract(archive_path, &staging)?;
-    context.check_canceled()?;
-
+    let stamp = millis();
+    let staging = tool_dir.join(format!(".staging_{stamp}"));
+    let backup = tool_dir.join(format!(".backup_{stamp}"));
     let current_path = DataPaths::tool_current_dir(&tool.id);
+    let current_file = DataPaths::tool_current_file(&tool.id);
     let version_dir = DataPaths::tool_version_dir(&tool.id, &version_dir_name(version));
 
-    context.log(format!("移除旧版本入口 {}", current_path.display()));
-    junction::remove(&current_path)?;
+    let action = tool
+        .install_for(request.scope)
+        .ok_or_else(|| TaskError::failed("缺少安装动作配置"))?;
+    let rollback = PortableRollback {
+        staging: staging.clone(),
+        backup: backup.clone(),
+        version_dir: version_dir.clone(),
+        current_path: current_path.clone(),
+        current_file,
+        previous_target: junction::read_target(&current_path)
+            .ok()
+            .filter(|path| path.exists()),
+        previous_version: ToolDetector::managed_version(&tool.id),
+        previous_path: env::get_path(InstallScope::User),
+        previous_env: action
+            .env
+            .iter()
+            .map(|(key, _)| (key.clone(), env::get_variable(key, InstallScope::User)))
+            .collect(),
+    };
 
-    if version_dir.exists() {
-        std::fs::remove_dir_all(&version_dir)?;
+    let outcome = install_portable_steps(
+        request,
+        mirror,
+        version,
+        archive_path,
+        &tool_dir,
+        &rollback,
+        context,
+    )
+    .await;
+
+    match outcome {
+        Ok(()) => {
+            if backup.exists() {
+                match std::fs::remove_dir_all(&backup) {
+                    Ok(()) => context.log(format!("已删除旧版本备份 {}", backup.display())),
+                    Err(error) => {
+                        context.warning(format!("无法删除旧版本备份 {}：{error}", backup.display()))
+                    }
+                }
+            }
+            prune_versions(&tool_dir, &version_dir, context);
+            Ok(())
+        }
+        Err(error) => {
+            if error.canceled {
+                context.warning("安装已取消，正在清理临时文件并恢复原版本");
+            } else {
+                context.warning(format!("安装失败，回滚到原有版本：{error}"));
+            }
+            rollback_portable(&rollback, context).await;
+            Err(error)
+        }
+    }
+}
+
+async fn install_portable_steps(
+    request: &InstallRequest<'_>,
+    mirror: &MirrorOption,
+    version: &str,
+    archive_path: &Path,
+    tool_dir: &Path,
+    state: &PortableRollback,
+    context: &TaskContext,
+) -> Result<(), TaskError> {
+    let tool = request.tool;
+
+    context.progress(Some(0.8), Some("解压安装包"));
+    context.log(format!("解压到 {}", state.staging.display()));
+    let root = archive::extract(archive_path, &state.staging)?;
+    context.check_canceled()?;
+
+    // 先保留旧版本目录，只有安装完全成功后才删除。
+    if state.version_dir.exists() {
+        context.log(format!("备份旧版本目录 {}", state.version_dir.display()));
+        std::fs::rename(&state.version_dir, &state.backup)?;
     }
     if path_utils::equals(
         &root.display().to_string(),
-        &staging.display().to_string(),
+        &state.staging.display().to_string(),
     ) {
-        std::fs::rename(&staging, &version_dir)?;
+        std::fs::rename(&state.staging, &state.version_dir)?;
     } else {
-        std::fs::rename(&root, &version_dir)?;
-        if staging.exists() {
-            let _ = std::fs::remove_dir_all(&staging);
+        std::fs::rename(&root, &state.version_dir)?;
+        if state.staging.exists() {
+            let _ = std::fs::remove_dir_all(&state.staging);
         }
     }
 
-    prune_versions(&tool_dir, &version_dir, context);
-    junction::create(&version_dir, &current_path)?;
-    std::fs::write(DataPaths::tool_current_file(&tool.id), version)?;
+    context.log(format!("切换入口 {}", state.current_path.display()));
+    junction::create(&state.version_dir, &state.current_path)?;
+    std::fs::write(&state.current_file, version)?;
 
     let bin_dir = if tool.managed_bin_relative.is_empty() {
-        current_path.clone()
+        state.current_path.clone()
     } else {
-        current_path.join(&tool.managed_bin_relative)
+        state.current_path.join(&tool.managed_bin_relative)
     };
     context.log(format!("配置用户 PATH：{}", bin_dir.display()));
     let tool_dir_text = tool_dir.display().to_string();
@@ -493,17 +871,13 @@ async fn install_portable(
         InstallScope::User,
     )
     .await?;
-    env::add_to_path(
-        &[bin_dir.display().to_string()],
-        InstallScope::User,
-    )
-    .await?;
+    env::add_to_path(&[bin_dir.display().to_string()], InstallScope::User).await?;
 
     let variables = install_variables(
         tool,
         &mirror.base_url,
         version,
-        &current_path.display().to_string(),
+        &state.current_path.display().to_string(),
         None,
     );
     let action = tool
@@ -517,7 +891,7 @@ async fn install_portable(
 
     apply_config_file(
         action.config_file.as_ref(),
-        &version_dir.display().to_string(),
+        &state.version_dir.display().to_string(),
         &variables,
         context,
     );
@@ -527,9 +901,98 @@ async fn install_portable(
     context.success(format!(
         "{} {version} 已安装到 {}",
         tool.name,
-        version_dir.display()
+        state.version_dir.display()
     ));
     Ok(())
+}
+
+/// 恢复旧版本目录、入口联接、版本记录、PATH 与环境变量。
+async fn rollback_portable(state: &PortableRollback, context: &TaskContext) {
+    if state.staging.exists() {
+        let _ = std::fs::remove_dir_all(&state.staging);
+    }
+
+    let same_version_dir = state
+        .previous_target
+        .as_ref()
+        .map(|path| {
+            path_utils::equals(
+                &path.display().to_string(),
+                &state.version_dir.display().to_string(),
+            )
+        })
+        .unwrap_or(false);
+    // 同版本重装且尚未备份时，version_dir 仍是正在使用的旧目录，不能删除。
+    if state.version_dir.exists() && (state.backup.exists() || !same_version_dir) {
+        if let Err(error) = std::fs::remove_dir_all(&state.version_dir) {
+            context.warning(format!(
+                "回滚时无法删除新版本目录 {}：{error}",
+                state.version_dir.display()
+            ));
+        }
+    }
+    if state.backup.exists() {
+        if let Err(error) = std::fs::rename(&state.backup, &state.version_dir) {
+            context.warning(format!(
+                "回滚时无法恢复旧版本目录 {}：{error}",
+                state.backup.display()
+            ));
+        }
+    }
+
+    let current_target = junction::read_target(&state.current_path).ok();
+    let current_unchanged = match (&current_target, &state.previous_target) {
+        (Some(current), Some(previous)) => path_utils::equals(
+            &current.display().to_string(),
+            &previous.display().to_string(),
+        ),
+        (None, None) => true,
+        _ => false,
+    };
+    if !current_unchanged {
+        let _ = junction::remove(&state.current_path);
+        match &state.previous_target {
+            Some(target) if target.exists() => {
+                if let Err(error) = junction::create(target, &state.current_path) {
+                    context.warning(format!("回滚时无法恢复入口联接：{error}"));
+                }
+            }
+            Some(target) => {
+                context.warning(format!("旧版本目录已不存在：{}", target.display()));
+            }
+            None => {}
+        }
+    }
+
+    match &state.previous_version {
+        Some(value) => {
+            let _ = std::fs::write(&state.current_file, value);
+        }
+        None => {
+            let _ = std::fs::remove_file(&state.current_file);
+        }
+    }
+
+    if env::get_path(InstallScope::User) != state.previous_path {
+        if let Err(error) = env::set_path(&state.previous_path, InstallScope::User).await {
+            context.warning(format!("回滚 PATH 失败：{error}"));
+        }
+    }
+    for (key, value) in &state.previous_env {
+        if env::get_variable(key, InstallScope::User) == *value {
+            continue;
+        }
+        match value {
+            Some(value) => {
+                if let Err(error) = env::set_variable(key, value, InstallScope::User).await {
+                    context.warning(format!("回滚环境变量 {key} 失败：{error}"));
+                }
+            }
+            None => {
+                let _ = env::remove_variable(key, InstallScope::User).await;
+            }
+        }
+    }
 }
 
 async fn run_installer(
@@ -559,9 +1022,12 @@ async fn run_installer(
         .collect::<Result<_, _>>()
         .map_err(TaskError::failed)?;
 
-    let executable_template = action.executable.clone().unwrap_or_else(|| "installer".to_string());
-    let mut executable = render_template(&executable_template, &variables)
-        .map_err(TaskError::failed)?;
+    let executable_template = action
+        .executable
+        .clone()
+        .unwrap_or_else(|| "installer".to_string());
+    let mut executable =
+        render_template(&executable_template, &variables).map_err(TaskError::failed)?;
     if executable == "installer" {
         executable = installer.display().to_string();
     } else if executable.eq_ignore_ascii_case("msiexec") {
@@ -593,13 +1059,9 @@ async fn run_installer(
         context.success("安装程序执行完成");
     } else {
         context.log("将请求管理员权限，请在弹出的 UAC 窗口确认");
-        let code = elevation::run(
-            &executable,
-            &join_args(&args),
-            Duration::from_secs(1800),
-        )
-        .await
-        .map_err(TaskError::from)?;
+        let code = elevation::run(&executable, &join_args(&args), Duration::from_secs(1800))
+            .await
+            .map_err(TaskError::from)?;
         if code == 3010 || code == 1641 {
             context.warning("安装完成，需要重启系统生效");
         } else if code != 0 {
@@ -685,12 +1147,15 @@ async fn install_with_manager(
     if manager != "rustup" {
         return Err(TaskError::failed(format!(
             "不支持的安装管理器：{}",
-            if manager.is_empty() { "未指定" } else { &manager }
+            if manager.is_empty() {
+                "未指定"
+            } else {
+                &manager
+            }
         )));
     }
 
-    let rustup_installer = installer
-        .ok_or_else(|| TaskError::failed("缺少 rustup 安装程序"))?;
+    let rustup_installer = installer.ok_or_else(|| TaskError::failed("缺少 rustup 安装程序"))?;
 
     if request.scope == InstallScope::User {
         context.progress(Some(0.85), Some(&format!("下载 {} 工具链", tool.name)));
@@ -717,7 +1182,7 @@ async fn install_with_manager(
                 &render_template(path_template, &variables).map_err(TaskError::failed)?,
             );
             context.log(format!("配置用户 PATH：{bin_dir}"));
-            env::add_to_path(&[bin_dir.clone()], InstallScope::User).await?;
+            env::add_to_path(std::slice::from_ref(&bin_dir), InstallScope::User).await?;
             let executable = PathBuf::from(&bin_dir).join(&tool.executable);
             verify(tool, &executable, Path::new(&bin_dir), context, &extra_env).await;
         }
@@ -813,7 +1278,10 @@ async fn install_with_npm(
 ) -> Result<(), TaskError> {
     let tool = request.tool;
     let Some(npm) = find_npm() else {
-        return Err(TaskError::failed("未找到 npm，请先安装 Node.js（含 npm）"));
+        return Err(TaskError::new(
+            ErrorKind::NotFound,
+            "未找到 npm，请先安装 Node.js（含 npm）",
+        ));
     };
     let action = tool
         .install_for(request.scope)
@@ -846,7 +1314,7 @@ async fn install_with_npm(
             &render_template(path_template, &variables).map_err(TaskError::failed)?,
         );
         context.log(format!("配置用户 PATH：{bin_dir}"));
-        env::add_to_path(&[bin_dir.clone()], InstallScope::User).await?;
+        env::add_to_path(std::slice::from_ref(&bin_dir), InstallScope::User).await?;
         let executable = PathBuf::from(&bin_dir).join(&tool.executable);
         verify(tool, &executable, Path::new(&bin_dir), context, extra_env).await;
     }
@@ -901,7 +1369,10 @@ async fn verify(
 ) {
     let resolved = resolve_executable(executable);
     let Some(resolved) = resolved else {
-        context.warning(format!("未找到安装后的可执行文件：{}", executable.display()));
+        context.warning(format!(
+            "未找到安装后的可执行文件：{}",
+            executable.display()
+        ));
         return;
     };
 
@@ -1015,10 +1486,8 @@ fn apply_config_file(
         return;
     }
     let source = Path::new(directory).join(&from);
-    if source.exists() {
-        if std::fs::copy(&source, &target).is_ok() {
-            context.log(format!("已根据 {from} 生成 {to}"));
-        }
+    if source.exists() && std::fs::copy(&source, &target).is_ok() {
+        context.log(format!("已根据 {from} 生成 {to}"));
     }
 }
 
@@ -1030,10 +1499,7 @@ fn install_variables(
     installer: Option<&str>,
 ) -> Vec<(String, String)> {
     let mut variables = tool.builtin_variables();
-    variables.push((
-        "mirror".to_string(),
-        path_utils::trim_url(mirror_base_url),
-    ));
+    variables.push(("mirror".to_string(), path_utils::trim_url(mirror_base_url)));
     variables.push(("installDir".to_string(), install_dir.to_string()));
     variables.extend(version_variables(tool, version));
     if let Some(installer) = installer {
@@ -1047,7 +1513,10 @@ fn version_dir_name(version: &str) -> String {
         .trim()
         .chars()
         .map(|character| {
-            if matches!(character, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
+            if matches!(
+                character,
+                '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            ) {
                 '_'
             } else {
                 character
@@ -1094,5 +1563,97 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{bytes} B")
     } else {
         format!("{value:.1} {}", UNITS[unit])
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tasks::TaskQueue;
+    use std::fs;
+
+    fn test_dir(name: &str) -> PathBuf {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|value| value.as_micros())
+            .unwrap_or_default();
+        let directory = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("target")
+            .join("test-tmp")
+            .join(format!("install-{name}-{stamp}"));
+        fs::create_dir_all(&directory).expect("创建测试目录失败");
+        directory
+    }
+
+    #[tokio::test]
+    async fn rollback_restores_backup_and_removes_staging() {
+        let base = test_dir("rollback");
+        let tool_dir = base.join("demo");
+        let staging = tool_dir.join(".staging_1");
+        let backup = tool_dir.join(".backup_1");
+        let version_dir = tool_dir.join("2.0.0");
+        fs::create_dir_all(&staging).expect("创建 staging 失败");
+        fs::write(staging.join("partial.txt"), "partial").expect("写入 staging 失败");
+        fs::create_dir_all(&backup).expect("创建 backup 失败");
+        fs::write(backup.join("old.txt"), "old").expect("写入 backup 失败");
+        fs::create_dir_all(&version_dir).expect("创建版本目录失败");
+        fs::write(version_dir.join("new.txt"), "new").expect("写入新版本失败");
+        let current_file = tool_dir.join("current.txt");
+        fs::write(&current_file, "2.0.0").expect("写入版本记录失败");
+
+        let state = PortableRollback {
+            staging: staging.clone(),
+            backup: backup.clone(),
+            version_dir: version_dir.clone(),
+            current_path: tool_dir.join("current"),
+            current_file: current_file.clone(),
+            previous_target: None,
+            previous_version: Some("1.0.0".to_string()),
+            previous_path: env::get_path(InstallScope::User),
+            previous_env: Vec::new(),
+        };
+
+        TaskQueue::new(None)
+            .run("rollback", "rollback", |context| async move {
+                rollback_portable(&state, &context).await;
+                Ok::<(), TaskError>(())
+            })
+            .await;
+
+        assert!(!staging.exists(), "staging 应被清理");
+        assert!(!backup.exists(), "备份应被恢复");
+        assert!(version_dir.join("old.txt").is_file(), "旧版本内容应恢复");
+        assert!(!version_dir.join("new.txt").exists(), "新版本内容应删除");
+        assert_eq!(
+            fs::read_to_string(&current_file).unwrap_or_default(),
+            "1.0.0"
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn cached_file_matches_expected_hash() {
+        let base = test_dir("cache");
+        let file = base.join("demo.bin");
+        fs::write(&file, b"abc").expect("写入测试文件失败");
+
+        assert!(
+            cached_file_matches(
+                &file,
+                "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+            )
+            .await
+            .unwrap_or(false)
+        );
+        assert!(
+            !cached_file_matches(&file, &"0".repeat(64))
+                .await
+                .unwrap_or(true)
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

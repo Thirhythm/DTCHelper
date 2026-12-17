@@ -2,8 +2,8 @@
 ///
 /// 与 Flutter 版一致，跟随 Windows「应用」模式；读取失败按浅色处理。
 pub fn is_dark_mode() -> bool {
-    use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
+    use winreg::enums::HKEY_CURRENT_USER;
 
     const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
 

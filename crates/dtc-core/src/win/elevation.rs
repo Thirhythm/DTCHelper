@@ -27,8 +27,9 @@ pub async fn run(
     timeout: Duration,
 ) -> Result<i32, ElevationError> {
     let temp = DataPaths::temp_dir();
-    fs::create_dir_all(&temp)
-        .map_err(|error| ElevationError { message: format!("创建临时目录失败：{error}") })?;
+    fs::create_dir_all(&temp).map_err(|error| ElevationError {
+        message: format!("创建临时目录失败：{error}"),
+    })?;
     let result_file = temp.join(format!("elevated_{}.txt", timestamp()));
     let result_path = result_file.display().to_string();
 
@@ -59,10 +60,7 @@ pub async fn run(
     }
 
     let content = fs::read_to_string(&result_file).unwrap_or_default();
-    let content = content
-        .trim_start_matches('\u{feff}')
-        .trim()
-        .to_string();
+    let content = content.trim_start_matches('\u{feff}').trim().to_string();
     let _ = fs::remove_file(&result_file);
 
     if let Some(detail) = content.strip_prefix("ERROR:") {
@@ -81,15 +79,17 @@ pub async fn run(
 /// 以管理员身份执行一段 PowerShell 脚本，返回退出码。
 pub async fn run_powershell(script: &str, timeout: Duration) -> Result<i32, ElevationError> {
     let temp = DataPaths::temp_dir();
-    fs::create_dir_all(&temp)
-        .map_err(|error| ElevationError { message: format!("创建临时目录失败：{error}") })?;
+    fs::create_dir_all(&temp).map_err(|error| ElevationError {
+        message: format!("创建临时目录失败：{error}"),
+    })?;
     let script_file = temp.join(format!("elevated_{}.ps1", timestamp()));
 
     // 写入 UTF-8 BOM，确保 Windows PowerShell 5 正确读取中文路径。
     let mut bytes = vec![0xEF, 0xBB, 0xBF];
     bytes.extend_from_slice(script.as_bytes());
-    fs::write(&script_file, bytes)
-        .map_err(|error| ElevationError { message: format!("写入提权脚本失败：{error}") })?;
+    fs::write(&script_file, bytes).map_err(|error| ElevationError {
+        message: format!("写入提权脚本失败：{error}"),
+    })?;
 
     let arguments = format!(
         "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File \"{}\"",

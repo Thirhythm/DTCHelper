@@ -24,17 +24,11 @@ pub async fn install(
 
     let info = ToolDetector::detect(tool).await;
     let Some(executable) = info.executable_path else {
-        context.warning(format!(
-            "未找到 {} 可执行文件，跳过扩展安装",
-            tool.name
-        ));
+        context.warning(format!("未找到 {} 可执行文件，跳过扩展安装", tool.name));
         return Ok(());
     };
     if !Path::new(&executable).is_file() {
-        context.warning(format!(
-            "未找到 {} 可执行文件，跳过扩展安装",
-            tool.name
-        ));
+        context.warning(format!("未找到 {} 可执行文件，跳过扩展安装", tool.name));
         return Ok(());
     }
 
@@ -83,10 +77,7 @@ pub async fn install(
             return Err(TaskError::canceled());
         }
         if !output.ok() {
-            context.warning(format!(
-                "扩展 {id} 安装失败，退出码 {}",
-                output.exit_code
-            ));
+            context.warning(format!("扩展 {id} 安装失败，退出码 {}", output.exit_code));
             continue;
         }
 
@@ -122,9 +113,8 @@ pub fn apply_locale_for_tool(tool: &ToolDefinition, locale: &str, context: &Task
 /// 写入 locale：已有 `"locale": "..."` 行则替换，否则在 JSON 末尾追加。
 pub fn apply_locale(path: &Path, locale: &str) -> std::io::Result<()> {
     static PATTERN: OnceLock<regex::Regex> = OnceLock::new();
-    let pattern = PATTERN.get_or_init(|| {
-        regex::Regex::new(r#""locale"\s*:\s*"[^"]*""#).expect("locale 正则无效")
-    });
+    let pattern = PATTERN
+        .get_or_init(|| regex::Regex::new(r#""locale"\s*:\s*"[^"]*""#).expect("locale 正则无效"));
 
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;

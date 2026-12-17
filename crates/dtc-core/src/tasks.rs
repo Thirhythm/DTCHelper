@@ -34,6 +34,61 @@ pub enum LogLevel {
     Error,
 }
 
+impl LogLevel {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Info => "info",
+            Self::Success => "success",
+            Self::Warning => "warning",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// 任务失败的分类，用于给出针对性的处理建议。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ErrorKind {
+    Network,
+    Certificate,
+    Permission,
+    DiskFull,
+    NotFound,
+    Integrity,
+    Canceled,
+    Other,
+}
+
+impl ErrorKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Network => "network",
+            Self::Certificate => "certificate",
+            Self::Permission => "permission",
+            Self::DiskFull => "disk-full",
+            Self::NotFound => "not-found",
+            Self::Integrity => "integrity",
+            Self::Canceled => "canceled",
+            Self::Other => "other",
+        }
+    }
+
+    /// 面向用户的一句话建议。
+    pub fn hint(&self) -> Option<&'static str> {
+        match self {
+            Self::Network => Some("请检查网络连接与系统代理设置后重试，或切换其他下载源"),
+            Self::Certificate => {
+                Some("请关闭代理、VPN 或 HTTPS 扫描软件后重试，并确认系统时间准确")
+            }
+            Self::Permission => Some("请尝试以管理员身份运行，或改用用户级安装"),
+            Self::DiskFull => Some("请清理磁盘空间后重试"),
+            Self::NotFound => Some("请确认工具或依赖已安装，或重新加载配置后重试"),
+            Self::Integrity => Some("下载文件校验未通过，请切换下载源后重试"),
+            Self::Canceled => None,
+            Self::Other => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct LogEntry {
     /// 本地时间 `HH:mm:ss`，与现版展示一致。
@@ -47,6 +102,7 @@ pub struct LogEntry {
 pub struct TaskError {
     pub message: String,
     pub canceled: bool,
+    pub kind: ErrorKind,
 }
 
 impl TaskError {
@@ -54,6 +110,15 @@ impl TaskError {
         Self {
             message: message.into(),
             canceled: false,
+            kind: ErrorKind::Other,
+        }
+    }
+
+    pub fn new(kind: ErrorKind, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            canceled: kind == ErrorKind::Canceled,
+            kind,
         }
     }
 
@@ -61,7 +126,13 @@ impl TaskError {
         Self {
             message: "任务已取消".to_string(),
             canceled: true,
+            kind: ErrorKind::Canceled,
         }
+    }
+
+    /// 对失败原因的处理建议；无可建议项时返回 None。
+    pub fn hint(&self) -> Option<&'static str> {
+        self.kind.hint()
     }
 }
 
@@ -75,32 +146,96 @@ impl std::error::Error for TaskError {}
 
 impl From<crate::win::archive::ArchiveError> for TaskError {
     fn from(error: crate::win::archive::ArchiveError) -> Self {
-        Self::failed(error.to_string())
+        let message = error.to_string();
+        Self::new(classify_message(&message), message)
     }
 }
 
 impl From<crate::win::download::DownloadError> for TaskError {
     fn from(error: crate::win::download::DownloadError) -> Self {
-        Self::failed(error.to_string())
+        use crate::win::download::DownloadError;
+        let kind = match &error {
+            DownloadError::Canceled => ErrorKind::Canceled,
+            DownloadError::Certificate(_) => ErrorKind::Certificate,
+            DownloadError::Http(_) | DownloadError::Network(_) => ErrorKind::Network,
+            DownloadError::Io(message) => io_message_kind(message),
+        };
+        Self::new(kind, error.to_string())
     }
 }
 
 impl From<crate::win::env::EnvError> for TaskError {
     fn from(error: crate::win::env::EnvError) -> Self {
-        Self::failed(error.to_string())
+        let message = error.to_string();
+        Self::new(classify_message(&message), message)
     }
 }
 
 impl From<crate::win::elevation::ElevationError> for TaskError {
     fn from(error: crate::win::elevation::ElevationError) -> Self {
-        Self::failed(error.to_string())
+        let message = error.to_string();
+        Self::new(classify_message(&message), message)
     }
 }
 
 impl From<std::io::Error> for TaskError {
     fn from(error: std::io::Error) -> Self {
-        Self::failed(error.to_string())
+        let kind = match error.kind() {
+            std::io::ErrorKind::PermissionDenied => ErrorKind::Permission,
+            std::io::ErrorKind::NotFound => ErrorKind::NotFound,
+            _ => io_message_kind(&error.to_string()),
+        };
+        Self::new(kind, error.to_string())
     }
+}
+
+/// 根据错误文本推断分类；兜底为 `Other`。
+fn classify_message(message: &str) -> ErrorKind {
+    let lower = message.to_lowercase();
+    let has = |keywords: &[&str]| keywords.iter().any(|keyword| lower.contains(keyword));
+
+    if has(&[
+        "拒绝访问",
+        "无权限",
+        "权限不足",
+        "管理员",
+        "access is denied",
+        "permission denied",
+        "administrator",
+        "elevation",
+    ]) {
+        return ErrorKind::Permission;
+    }
+    if has(&[
+        "磁盘空间不足",
+        "磁盘已满",
+        "空间不足",
+        "no space left",
+        "not enough space",
+        "disk full",
+    ]) {
+        return ErrorKind::DiskFull;
+    }
+    if has(&[
+        "未找到",
+        "找不到",
+        "not found",
+        "cannot find",
+        "no such file",
+    ]) {
+        return ErrorKind::NotFound;
+    }
+    if has(&["证书", "certificate", "tls", "ssl", "handshake"]) {
+        return ErrorKind::Certificate;
+    }
+    ErrorKind::Other
+}
+
+fn io_message_kind(message: &str) -> ErrorKind {
+    if message.contains("os error 112") || message.contains("os error 39") {
+        return ErrorKind::DiskFull;
+    }
+    classify_message(message)
 }
 
 #[derive(Debug, Clone)]
@@ -147,9 +282,7 @@ impl TaskContext {
             })),
             sink,
             canceled: Arc::new(AtomicBool::new(false)),
-            last_emit: Arc::new(Mutex::new(
-                Instant::now() - Duration::from_secs(1),
-            )),
+            last_emit: Arc::new(Mutex::new(Instant::now() - Duration::from_secs(1))),
         }
     }
 
@@ -200,7 +333,11 @@ impl TaskContext {
     }
 
     fn add_log(&self, message: String, level: LogLevel) {
+        let mut task_id = String::new();
+        let mut title = String::new();
         if let Ok(mut state) = self.state.lock() {
+            task_id = state.id.clone();
+            title = state.title.clone();
             state.logs.push(LogEntry {
                 time: local_time(),
                 message: message.clone(),
@@ -210,8 +347,9 @@ impl TaskContext {
                 let remove = state.logs.len() - 800;
                 state.logs.drain(0..remove);
             }
-            state.message = message;
+            state.message = message.clone();
         }
+        crate::logging::write_task(&task_id, &title, level.as_str(), &message);
         self.emit(true);
     }
 
@@ -315,20 +453,18 @@ impl TaskQueue {
     }
 
     /// 执行单个任务并返回最终状态。
-    pub async fn run<F, Fut>(
-        &self,
-        id: &str,
-        title: &str,
-        action: F,
-    ) -> (TaskStatus, TaskSnapshot)
+    pub async fn run<F, Fut>(&self, id: &str, title: &str, action: F) -> (TaskStatus, TaskSnapshot)
     where
         F: FnOnce(TaskContext) -> Fut,
         Fut: Future<Output = Result<(), TaskError>>,
     {
         let context = TaskContext::new(id, title, self.sink.clone());
         if let Ok(mut tasks) = self.tasks.lock() {
+            // 重试会复用任务 id，先清理旧记录，保证取消与快照都指向本次执行。
+            tasks.retain(|task| task.id() != id);
             tasks.push(context.clone());
         }
+        crate::logging::write("info", &format!("[task:{id}] 开始：{title}"));
         context.emit(true);
 
         let outcome = action(context.clone()).await;
@@ -344,10 +480,17 @@ impl TaskQueue {
             }
             Err(error) => {
                 context.error(format!("失败：{error}"));
+                if let Some(hint) = error.hint() {
+                    context.warning(format!("建议：{hint}"));
+                }
                 context.set_status(TaskStatus::Failed, "执行失败");
                 TaskStatus::Failed
             }
         };
+        crate::logging::write(
+            "info",
+            &format!("[task:{id}] 结束：{}（{title}）", status.as_str()),
+        );
         (status, context.snapshot())
     }
 }
@@ -356,4 +499,57 @@ impl TaskQueue {
 pub fn local_time() -> String {
     let (hour, minute, second) = crate::win::clock::local_hms();
     format!("{hour:02}:{minute:02}:{second:02}")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn classifies_io_errors_and_hints() {
+        let error: TaskError =
+            std::io::Error::new(std::io::ErrorKind::PermissionDenied, "denied").into();
+        assert_eq!(error.kind, ErrorKind::Permission);
+        assert!(error.hint().is_some());
+
+        let missing: TaskError =
+            std::io::Error::new(std::io::ErrorKind::NotFound, "missing").into();
+        assert_eq!(missing.kind, ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn classifies_download_errors() {
+        use crate::win::download::DownloadError;
+
+        let certificate: TaskError = DownloadError::Certificate("tls".into()).into();
+        assert_eq!(certificate.kind, ErrorKind::Certificate);
+        assert!(certificate.hint().is_some());
+
+        let canceled: TaskError = DownloadError::Canceled.into();
+        assert_eq!(canceled.kind, ErrorKind::Canceled);
+        assert!(canceled.canceled);
+        assert!(canceled.hint().is_none());
+    }
+
+    #[test]
+    fn default_failure_has_no_hint() {
+        let error = TaskError::failed("未知错误");
+        assert_eq!(error.kind, ErrorKind::Other);
+        assert!(error.hint().is_none());
+    }
+
+    #[tokio::test]
+    async fn rerun_same_id_replaces_previous_task() {
+        let queue = TaskQueue::new(None);
+        queue
+            .run("demo", "第一次", |_| async { Ok::<(), TaskError>(()) })
+            .await;
+        queue
+            .run("demo", "重试", |_| async { Ok::<(), TaskError>(()) })
+            .await;
+
+        let snapshots = queue.snapshots();
+        assert_eq!(snapshots.len(), 1, "同一 id 只应保留最新任务");
+        assert_eq!(snapshots[0].title, "重试");
+    }
 }

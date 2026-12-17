@@ -9,13 +9,22 @@ use dtc_ui::AppWindow;
 fn main() -> Result<(), slint::PlatformError> {
     let started = std::time::Instant::now();
 
+    let _ = dtc_core::logging::init();
+    install_panic_hook();
+    log(&format!(
+        "[startup] DTCHelper {} 启动",
+        env!("CARGO_PKG_VERSION")
+    ));
+
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(2)
         .enable_all()
         .build()
         .expect("创建后台运行时失败");
 
-    let _ = dtc_core::win::paths::DataPaths::ensure();
+    if let Err(error) = dtc_core::win::paths::DataPaths::ensure() {
+        log(&format!("[startup] 创建数据目录失败：{error}"));
+    }
 
     let ui = AppWindow::new()?;
     fit_window(&ui);
@@ -41,10 +50,22 @@ fn main() -> Result<(), slint::PlatformError> {
 }
 
 fn log(line: &str) {
+    dtc_core::logging::write("info", line);
     use std::io::Write;
     let mut stderr = std::io::stderr().lock();
     let _ = writeln!(stderr, "{line}");
     let _ = stderr.flush();
+}
+
+/// 记录崩溃信息与调用栈，便于用户反馈问题时定位。
+fn install_panic_hook() {
+    std::panic::set_hook(Box::new(|info| {
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        let message = format!("panic: {info}\n{backtrace}");
+        dtc_core::logging::write("error", &message);
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr().lock(), "{message}");
+    }));
 }
 
 /// 按屏幕尺寸收缩窗口，避免在低分辨率下底部任务栏落在屏幕外。
@@ -55,8 +76,8 @@ fn fit_window(ui: &AppWindow) {
     let scale = ui.window().scale_factor();
     let logical_width = screen_width as f32 / scale;
     let logical_height = screen_height as f32 / scale;
-    let width = logical_width.min(1000.0).max(760.0);
-    let height = (logical_height - 72.0).min(680.0).max(480.0);
+    let width = logical_width.clamp(760.0, 1000.0);
+    let height = (logical_height - 72.0).clamp(480.0, 680.0);
     ui.set_window_width(width);
     ui.set_window_height(height);
     log(&format!(

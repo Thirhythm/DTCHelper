@@ -1,0 +1,54 @@
+//! 工具列表的搜索与筛选栏。
+
+import { Button, CheckBox, LineEdit } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+
+export component SearchBar inherits HorizontalLayout {
+    in-out property <string> search-text;
+    in-out property <bool> installed-only;
+    in-out property <bool> sort-by-name;
+    /// 首页本身就是已安装列表，不再重复提供「仅已安装」筛选。
+    in property <bool> show-installed-filter: false;
+
+    callback search-edited(string);
+    callback search-cleared();
+    callback installed-only-toggled(bool);
+    callback sort-by-name-toggled(bool);
+
+    height: 28px;
+    spacing: 8px;
+
+    LineEdit {
+        width: 220px;
+        text <=> root.search-text;
+        placeholder-text: "搜索名称、标识或分类";
+        edited(value) => {
+            root.search-edited(value);
+        }
+    }
+
+    if root.search-text != "" : Button {
+        text: "清除";
+        clicked => {
+            root.search-cleared();
+        }
+    }
+
+    Rectangle { }
+
+    if root.show-installed-filter : CheckBox {
+        text: "仅已安装";
+        checked: root.installed-only;
+        toggled => {
+            root.installed-only-toggled(self.checked);
+        }
+    }
+
+    CheckBox {
+        text: "按名称排序";
+        checked: root.sort-by-name;
+        toggled => {
+            root.sort-by-name-toggled(self.checked);
+        }
+    }
+}

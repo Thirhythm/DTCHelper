@@ -291,11 +291,24 @@ pub struct VersionSpec {
     pub parts: Vec<(String, VersionPart)>,
 }
 
+/// 校验文件配置（如 `SHASUMS256.txt`）。
+#[derive(Debug, Clone, Default)]
+pub struct ChecksumConfig {
+    /// 校验文件地址（模板）。
+    pub url: String,
+    /// 校验文件中对应的文件名（模板）；为空时使用安装包文件名。
+    pub file: Option<String>,
+}
+
 /// 安装包模板。
 #[derive(Debug, Clone, Default)]
 pub struct ArtifactConfig {
     pub file_name: Option<String>,
     pub url: Option<String>,
+    /// 直接给出期望的 SHA-256（模板），适用于固定版本或自定义工具。
+    pub sha256: Option<String>,
+    /// 从校验文件读取 SHA-256。
+    pub checksums: Option<ChecksumConfig>,
 }
 
 /// 安装方式。

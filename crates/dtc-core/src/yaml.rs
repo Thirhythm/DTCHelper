@@ -177,9 +177,7 @@ pub fn named_entries(value: Option<&Value>, context: &str) -> NamedEntries {
                 }
             }
         }
-        _ => result
-            .errors
-            .push(format!("{context} 必须是列表或映射")),
+        _ => result.errors.push(format!("{context} 必须是列表或映射")),
     }
     result
 }

@@ -120,11 +120,8 @@ pub fn parse(content: &str, source: &str) -> Result<ToolDefinition, ToolConfigEr
     let install = parse_install(map.get("install"), &mut errors);
     let uninstall = parse_uninstall(map.get("uninstall"));
     let shortcut = parse_shortcut(map.get("shortcut"), &mut errors);
-    let package_sources = parse_package_sources(
-        map.get("packageSources"),
-        map.get("mirrorEnv"),
-        &mut errors,
-    );
+    let package_sources =
+        parse_package_sources(map.get("packageSources"), map.get("mirrorEnv"), &mut errors);
     let extensions = parse_extensions(map.get("extensions"), &mut errors);
     let addons = parse_addons(map.get("addons"), &mut errors);
     let extension_args = string_list(map.get("extensionArgs"));
@@ -193,11 +190,16 @@ fn is_valid_id(id: &str) -> bool {
         Some(first) if first.is_ascii_lowercase() || first.is_ascii_digit() => {}
         _ => return false,
     }
-    chars.all(|item| item.is_ascii_lowercase() || item.is_ascii_digit() || item == '-' || item == '_')
+    chars.all(|item| {
+        item.is_ascii_lowercase() || item.is_ascii_digit() || item == '-' || item == '_'
+    })
 }
 
 fn non_empty(value: &Option<String>) -> bool {
-    value.as_deref().map(|item| !item.is_empty()).unwrap_or(false)
+    value
+        .as_deref()
+        .map(|item| !item.is_empty())
+        .unwrap_or(false)
 }
 
 fn parse_version(raw: Option<&Value>, errors: &mut Vec<String>) -> VersionSpec {
@@ -231,7 +233,10 @@ fn parse_version(raw: Option<&Value>, errors: &mut Vec<String>) -> VersionSpec {
     let sources = parse_sources(map.get("sources"), errors, "version.sources");
 
     let mut list_sources = Vec::new();
-    if map.get("list").is_some_and(|value| !matches!(value, Value::Null)) {
+    if map
+        .get("list")
+        .is_some_and(|value| !matches!(value, Value::Null))
+    {
         let entries = as_list(map.get("list"));
         if entries.is_empty() {
             errors.push("version.list 必须是非空列表".to_string());
@@ -252,7 +257,11 @@ fn parse_version(raw: Option<&Value>, errors: &mut Vec<String>) -> VersionSpec {
     }
 }
 
-fn parse_sources(raw: Option<&Value>, errors: &mut Vec<String>, prefix: &str) -> Vec<VersionSource> {
+fn parse_sources(
+    raw: Option<&Value>,
+    errors: &mut Vec<String>,
+    prefix: &str,
+) -> Vec<VersionSource> {
     let entries = as_list(raw);
     if entries.is_empty() {
         errors.push(format!("{prefix} 不能为空"));
@@ -442,9 +451,40 @@ fn parse_artifacts(
             ));
             continue;
         }
-        result.push((scope, ArtifactConfig { file_name, url }));
+        let sha256 = scope_map.text("sha256").filter(|value| !value.is_empty());
+        let checksums = parse_checksums(
+            scope_map.get("checksums"),
+            errors,
+            &format!("{context}.{}.checksums", scope.as_str()),
+        );
+        result.push((
+            scope,
+            ArtifactConfig {
+                file_name,
+                url,
+                sha256,
+                checksums,
+            },
+        ));
     }
     result
+}
+
+fn parse_checksums(
+    raw: Option<&Value>,
+    errors: &mut Vec<String>,
+    context: &str,
+) -> Option<ChecksumConfig> {
+    let map = as_map(raw)?;
+    let url = map.text("url").filter(|value| !value.is_empty());
+    let Some(url) = url else {
+        errors.push(format!("{context} 缺少 url"));
+        return None;
+    };
+    Some(ChecksumConfig {
+        url,
+        file: map.text("file").filter(|value| !value.is_empty()),
+    })
 }
 
 fn parse_install(
@@ -645,11 +685,7 @@ fn parse_package_sources(
             errors.push("packageSources 项缺少 id".to_string());
             continue;
         };
-        let env = parse_string_map(
-            map.get("env"),
-            errors,
-            &format!("packageSources.{id}.env"),
-        );
+        let env = parse_string_map(map.get("env"), errors, &format!("packageSources.{id}.env"));
         if env.is_empty() {
             errors.push(format!("packageSources.{id} 缺少 env"));
             continue;
@@ -747,7 +783,11 @@ fn parse_addons(raw: Option<&Value>, errors: &mut Vec<String>) -> Vec<ToolAddon>
     result
 }
 
-fn parse_string_map(raw: Option<&Value>, errors: &mut Vec<String>, context: &str) -> Vec<(String, String)> {
+fn parse_string_map(
+    raw: Option<&Value>,
+    errors: &mut Vec<String>,
+    context: &str,
+) -> Vec<(String, String)> {
     let (values, invalid) = string_map(raw);
     for key in invalid {
         errors.push(format!("{context}.{key} 必须是字符串"));

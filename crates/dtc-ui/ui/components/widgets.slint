@@ -1,0 +1,254 @@
+﻿//! 基础控件：按钮、状态、侧栏项与设置页容器。
+
+import { Button } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { FolderIcon, RefreshIcon, TrashIcon } from "icons.slint";
+
+// ---- 基础控件 ----
+
+export component IconButton inherits Rectangle {
+    // 0 文件夹，1 删除，2 刷新
+    in property <int> kind: 0;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    width: 28px;
+    height: 28px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 4px;
+    background: touch.has-hover && enabled ? Theme.hover-color : transparent;
+    opacity: enabled ? 1 : 0.4;
+
+    touch := TouchArea {
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+
+    if kind == 0 : FolderIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+    if kind == 1 : TrashIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+    if kind == 2 : RefreshIcon {
+        x: (parent.width - self.width) / 2;
+        y: (parent.height - self.height) / 2;
+    }
+}
+
+export component PrimaryButton inherits Rectangle {
+    in property <string> text;
+    in property <bool> enabled: true;
+    callback clicked();
+
+    height: 32px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 4px;
+    background: !enabled ? Theme.muted-color : touch.has-hover ? Theme.accent-color.darker(0.12) : Theme.accent-color;
+
+    HorizontalLayout {
+        padding-left: 14px;
+        padding-right: 14px;
+        alignment: center;
+        Text {
+            text: root.text;
+            color: #ffffff;
+            font-size: 13px;
+            horizontal-alignment: center;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            if (root.enabled) {
+                root.clicked();
+            }
+        }
+    }
+}
+
+export component StatusChip inherits Rectangle {
+    in property <int> state: 0;
+
+    property <color> tone: state == 1 ? Theme.success-color : state == 2 ? Theme.warning-color : state == 3 ? Theme.accent-color : Theme.muted-color;
+    property <string> caption: state == 1 ? "已安装" : state == 2 ? "可升级" : state == 3 ? "检测中" : "未安装";
+
+    width: 60px;
+    height: 20px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 10px;
+    background: tone.transparentize(0.88);
+
+    Text {
+        text: caption;
+        color: tone;
+        font-size: 11px;
+        font-weight: 600;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}
+
+export component SideItem inherits Rectangle {
+    in property <string> title;
+    in property <bool> selected: false;
+    callback clicked();
+
+    height: 36px;
+    border-radius: 6px;
+    background: selected ? Theme.accent-color : (touch.has-hover ? Theme.hover-color : transparent);
+
+    touch := TouchArea {
+        clicked => {
+            root.clicked();
+        }
+    }
+
+    HorizontalLayout {
+        padding-left: 10px;
+        Text {
+            text: title;
+            color: selected ? #ffffff : Theme.text-color;
+            font-size: 13px;
+            vertical-alignment: center;
+        }
+    }
+}
+
+export component RadioItem inherits Rectangle {
+    in property <string> text;
+    in property <bool> selected: false;
+    callback picked();
+
+    height: 28px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    background: transparent;
+
+    HorizontalLayout {
+        padding-left: 2px;
+        padding-right: 12px;
+        spacing: 8px;
+        alignment: start;
+
+        VerticalLayout {
+            width: 16px;
+            alignment: center;
+
+            Rectangle {
+                width: 16px;
+                height: 16px;
+                border-radius: 8px;
+                border-width: 1px;
+                border-color: root.selected ? Theme.accent-color : Theme.muted-color;
+                background: transparent;
+
+                if root.selected : Rectangle {
+                    x: 4px;
+                    y: 4px;
+                    width: 8px;
+                    height: 8px;
+                    border-radius: 4px;
+                    background: Theme.accent-color;
+                }
+            }
+        }
+        Text {
+            text: root.text;
+            color: Theme.text-color;
+            font-size: 13px;
+            vertical-alignment: center;
+        }
+    }
+
+    touch := TouchArea {
+        clicked => {
+            root.picked();
+        }
+    }
+}
+
+export component Section inherits Rectangle {
+    in property <string> title;
+
+    background: Theme.surface-color;
+    border-width: 1px;
+    border-color: Theme.border-color;
+    border-radius: 8px;
+
+    VerticalLayout {
+        padding: 14px;
+        spacing: 8px;
+        Text {
+            text: root.title;
+            color: Theme.text-color;
+            font-size: 14px;
+            font-weight: 600;
+        }
+        Rectangle { height: 1px; background: Theme.border-color; }
+        @children
+    }
+}
+
+export component PathRow inherits HorizontalLayout {
+    in property <string> label;
+    in property <string> path;
+    callback open();
+
+    spacing: 8px;
+    height: 24px;
+
+    Text {
+        text: root.label;
+        color: Theme.muted-color;
+        font-size: 12px;
+        width: 96px;
+        vertical-alignment: center;
+    }
+    Text {
+        text: root.path;
+        color: Theme.text-color;
+        font-size: 12px;
+        overflow: elide;
+        vertical-alignment: center;
+    }
+    Rectangle { }
+    Button {
+        text: "打开";
+        clicked => {
+            root.open();
+        }
+    }
+}
+
+export component StepDot inherits Rectangle {
+    in property <int> index;
+    in property <bool> active;
+    in property <bool> done;
+
+    width: 20px;
+    height: 20px;
+    horizontal-stretch: 0;
+    vertical-stretch: 0;
+    border-radius: 10px;
+    border-width: 1px;
+    border-color: active || done ? Theme.accent-color : Theme.border-color;
+    background: active || done ? Theme.accent-color : transparent;
+
+    Text {
+        text: index + "";
+        color: active || done ? #ffffff : Theme.muted-color;
+        font-size: 11px;
+        horizontal-alignment: center;
+        vertical-alignment: center;
+    }
+}

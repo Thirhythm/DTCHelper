@@ -9,9 +9,7 @@ impl DataPaths {
     fn env_dir(name: &str, fallback: &str) -> PathBuf {
         match std::env::var(name) {
             Ok(value) if !value.trim().is_empty() => PathBuf::from(value),
-            _ => std::env::current_dir()
-                .unwrap_or_default()
-                .join(fallback),
+            _ => std::env::current_dir().unwrap_or_default().join(fallback),
         }
     }
 

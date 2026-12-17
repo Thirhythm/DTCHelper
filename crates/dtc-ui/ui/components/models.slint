@@ -1,0 +1,82 @@
+﻿//! 列表与对话框共用的数据结构。
+
+export struct ToolRow {
+    id: string,
+    name: string,
+    state: int,
+    version: string,
+    source: string,
+    path: string,
+    message: string,
+    installed: bool,
+    outdated: bool,
+    can-uninstall: bool,
+    checking: bool,
+    active: bool,
+    progress: float,
+    task-message: string,
+    icon: image,
+    has-icon: bool,
+}
+
+export struct ListRow {
+    // 0 分类标题，1 工具卡片行，2 流程折叠标题，3 流程内容
+    kind: int,
+    title: string,
+    count: int,
+    // 一行内的工具卡片，数量随窗口宽度变化
+    tools: [ToolRow],
+    expanded: bool,
+}
+
+export struct TaskRowUI {
+    id: string,
+    title: string,
+    status: int,
+    progress: float,
+    message: string,
+    active: bool,
+}
+
+export struct LogRowUI {
+    time: string,
+    message: string,
+    level: int,
+}
+
+export struct FlowRow {
+    id: string,
+    name: string,
+    steps: int,
+    has-error: bool,
+    builtin: bool,
+}
+
+export struct FlowStepRow {
+    index: int,
+    name: string,
+    summary: string,
+    kind: string,
+}
+
+export struct HealthRow {
+    // 1 警告，2 错误
+    level: int,
+    title: string,
+    detail: string,
+    // 修复按钮文案；为空表示只能人工处理
+    action: string,
+    fixable: bool,
+}
+
+export struct DependencyRow {
+    // 0 依赖勾选，1 版本标题，2 版本下拉，3 错误信息，4 扩展标题，5 扩展勾选
+    kind: int,
+    dep-index: int,
+    ext-index: int,
+    label: string,
+    checked: bool,
+    version-labels: [string],
+    version-index: int,
+    loading: bool,
+}

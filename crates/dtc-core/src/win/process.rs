@@ -1,4 +1,4 @@
-﻿//! 子进程执行封装：超时终止进程树、输出解码、隐藏控制台窗口。
+//! 子进程执行封装：超时终止进程树、输出解码、隐藏控制台窗口。
 
 use std::path::PathBuf;
 use std::process::Stdio;
@@ -87,7 +87,6 @@ impl ProcessRequest {
 
 /// 执行子进程；启动失败不返回 Err，而是给出退出码 -1 与错误信息。
 pub async fn run(request: ProcessRequest) -> ProcessOutput {
-
     let mut command = if request.run_in_shell {
         let mut command = Command::new("cmd.exe");
         command.arg("/C").arg(&request.program).args(&request.args);
@@ -195,8 +194,14 @@ pub async fn run(request: ProcessRequest) -> ProcessOutput {
         }
     }
 
-    let stdout = stdout_sink.lock().map(|value| value.clone()).unwrap_or_default();
-    let stderr = stderr_sink.lock().map(|value| value.clone()).unwrap_or_default();
+    let stdout = stdout_sink
+        .lock()
+        .map(|value| value.clone())
+        .unwrap_or_default();
+    let stderr = stderr_sink
+        .lock()
+        .map(|value| value.clone())
+        .unwrap_or_default();
     let exit_code = if timed_out {
         -1
     } else {
@@ -311,18 +316,16 @@ pub async fn powershell(script: &str, timeout: Duration) -> ProcessOutput {
          [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
          $OutputEncoding = [System.Text.Encoding]::UTF8; {script}"
     );
-    run(
-        ProcessRequest::new("powershell.exe")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-ExecutionPolicy",
-                "Bypass",
-                "-Command",
-                full.as_str(),
-            ])
-            .timeout(timeout),
-    )
+    run(ProcessRequest::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            full.as_str(),
+        ])
+        .timeout(timeout))
     .await
 }
 

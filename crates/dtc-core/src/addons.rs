@@ -33,10 +33,7 @@ pub async fn install(
     }
 
     let mut variables = tool.builtin_variables();
-    variables.push((
-        "mirror".to_string(),
-        path_utils::trim_url(mirror_base_url),
-    ));
+    variables.push(("mirror".to_string(), path_utils::trim_url(mirror_base_url)));
     variables.push(("installDir".to_string(), install_dir.to_string()));
     variables.extend(version_variables(tool, version));
 
@@ -124,23 +121,24 @@ async fn install_archive(
 
     let progress_context = context.clone();
     let addon_name = addon.name.clone();
-    let reporter = Arc::new(move |received: u64, total: Option<u64>| match total
-        .filter(|value| *value > 0)
-    {
-        Some(total) => progress_context.progress(
-            Some(base + (end - base) * (received as f64 / total as f64)),
-            Some(&format!(
-                "{} {} / {}",
-                addon_name,
-                format_bytes(received),
-                format_bytes(total)
-            )),
-        ),
-        None => progress_context.progress(
-            Some(base),
-            Some(&format!("{} {}", addon_name, format_bytes(received))),
-        ),
-    });
+    let reporter =
+        Arc::new(
+            move |received: u64, total: Option<u64>| match total.filter(|value| *value > 0) {
+                Some(total) => progress_context.progress(
+                    Some(base + (end - base) * (received as f64 / total as f64)),
+                    Some(&format!(
+                        "{} {} / {}",
+                        addon_name,
+                        format_bytes(received),
+                        format_bytes(total)
+                    )),
+                ),
+                None => progress_context.progress(
+                    Some(base),
+                    Some(&format!("{} {}", addon_name, format_bytes(received))),
+                ),
+            },
+        );
 
     downloads
         .download(
@@ -155,12 +153,7 @@ async fn install_archive(
     context.success(format!("下载完成：{}", archive_path.display()));
     context.check_canceled()?;
 
-    let staging = DataPaths::temp_dir().join(format!(
-        "{}_{}_{}",
-        tool.id,
-        addon.id,
-        millis()
-    ));
+    let staging = DataPaths::temp_dir().join(format!("{}_{}_{}", tool.id, addon.id, millis()));
     let result = async {
         let root = archive::extract(archive_path, &staging)?;
         let source = match addon.strip_root.as_deref().map(str::trim) {

@@ -46,7 +46,11 @@ fn parse_errors(text: &str) -> Vec<String> {
 #[test]
 fn builtin_toolchains_parse_and_sort() {
     let registry = ToolRegistry::load(&assets_dir(), None);
-    let issues: Vec<String> = registry.issues().iter().map(|item| item.to_string()).collect();
+    let issues: Vec<String> = registry
+        .issues()
+        .iter()
+        .map(|item| item.to_string())
+        .collect();
     assert!(issues.is_empty(), "存在解析问题：{issues:#?}");
     assert_eq!(registry.tools().len(), 56, "内置工具链数量应为 56");
 
@@ -54,8 +58,16 @@ fn builtin_toolchains_parse_and_sort() {
     for tool in registry.tools() {
         assert!(ids.insert(tool.id.clone()), "重复的 id：{}", tool.id);
         assert!(!tool.mirrors.is_empty(), "{} 未配置 mirrors", tool.id);
-        assert!(!tool.version.sources.is_empty(), "{} 未配置版本来源", tool.id);
-        assert!(!tool.install_scopes().is_empty(), "{} 未配置安装范围", tool.id);
+        assert!(
+            !tool.version.sources.is_empty(),
+            "{} 未配置版本来源",
+            tool.id
+        );
+        assert!(
+            !tool.install_scopes().is_empty(),
+            "{} 未配置安装范围",
+            tool.id
+        );
         for mirror in &tool.mirrors {
             assert!(
                 mirror.base_url.starts_with("http://") || mirror.base_url.starts_with("https://"),
@@ -89,7 +101,8 @@ fn node_matches_expected_shape() {
     assert!(node.has_mirror_choice());
     assert_eq!(node.package_sources.len(), 2);
     assert_eq!(
-        node.default_package_source().map(|source| source.id.as_str()),
+        node.default_package_source()
+            .map(|source| source.id.as_str()),
         Some("npmmirror")
     );
     assert_eq!(
@@ -98,8 +111,14 @@ fn node_matches_expected_shape() {
     );
     assert!(node.artifact_for(InstallScope::User).is_some());
     assert!(node.artifact_for(InstallScope::System).is_some());
+    let checksum = node
+        .artifact_for(InstallScope::User)
+        .and_then(|artifact| artifact.checksums.as_ref())
+        .expect("node 用户级安装包应配置校验文件");
+    assert!(checksum.url.contains("SHASUMS256.txt"));
     assert_eq!(
-        node.install_for(InstallScope::User).map(|action| action.mode),
+        node.install_for(InstallScope::User)
+            .map(|action| action.mode),
         Some(dtc_core::models::InstallMode::Portable)
     );
     assert_eq!(node.version.parts.len(), 0);
@@ -190,7 +209,9 @@ fn reports_missing_required_fields() {
 fn reports_addon_missing_fields() {
     let errors = parse_errors(&minimal("addons:\n  templates:\n    name: 导出模板\n"));
     assert!(
-        errors.iter().any(|error| error == "addons.templates 缺少 url、target"),
+        errors
+            .iter()
+            .any(|error| error == "addons.templates 缺少 url、target"),
         "实际：{errors:#?}"
     );
 }

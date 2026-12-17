@@ -1,4 +1,4 @@
-﻿//! 用户/系统环境变量与 PATH 读写。
+//! 用户/系统环境变量与 PATH 读写。
 //!
 //! User scope writes `HKCU\Environment` directly, an order of magnitude faster than invoking PowerShell;
 //! System scope requires elevation, so it runs through an elevated script.
@@ -7,9 +7,7 @@ use std::fmt;
 
 use winreg::RegKey;
 use winreg::RegValue;
-use winreg::enums::{
-    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_EXPAND_SZ, REG_SZ,
-};
+use winreg::enums::{HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, REG_EXPAND_SZ, REG_SZ};
 
 use crate::models::InstallScope;
 use crate::win::elevation;
@@ -51,12 +49,20 @@ pub fn get_path(scope: InstallScope) -> String {
     get_variable("Path", scope).unwrap_or_default()
 }
 
+/// 列出指定范围已设置的环境变量；无法解码的值会被跳过。
+pub fn list_variables(scope: InstallScope) -> Vec<(String, String)> {
+    let Some(key) = open_key(scope, false) else {
+        return Vec::new();
+    };
+    key.enum_values()
+        .flatten()
+        .filter_map(|(name, value)| decode_reg_string(&value.bytes).map(|text| (name, text)))
+        .filter(|(_, text)| !text.is_empty())
+        .collect()
+}
+
 /// 写入环境变量；已存在且为 `REG_EXPAND_SZ` 时保持可展开类型。
-pub async fn set_variable(
-    name: &str,
-    value: &str,
-    scope: InstallScope,
-) -> Result<(), EnvError> {
+pub async fn set_variable(name: &str, value: &str, scope: InstallScope) -> Result<(), EnvError> {
     match scope {
         InstallScope::User => {
             let key = open_key(scope, true)
@@ -77,7 +83,9 @@ pub async fn set_variable(
                 .await
                 .map_err(|error| EnvError::new(error.to_string()))?;
             if code != 0 {
-                return Err(EnvError::new(format!("写入系统环境变量失败，退出码 {code}")));
+                return Err(EnvError::new(format!(
+                    "写入系统环境变量失败，退出码 {code}"
+                )));
             }
             Ok(())
         }
@@ -104,7 +112,9 @@ pub async fn remove_variable(name: &str, scope: InstallScope) -> Result<(), EnvE
                 .await
                 .map_err(|error| EnvError::new(error.to_string()))?;
             if code != 0 {
-                return Err(EnvError::new(format!("删除系统环境变量失败，退出码 {code}")));
+                return Err(EnvError::new(format!(
+                    "删除系统环境变量失败，退出码 {code}"
+                )));
             }
             Ok(())
         }
@@ -116,10 +126,7 @@ pub async fn set_path(value: &str, scope: InstallScope) -> Result<(), EnvError> 
 }
 
 /// 将目录加入 PATH（去重、置前），返回新的 PATH。
-pub async fn add_to_path(
-    directories: &[String],
-    scope: InstallScope,
-) -> Result<String, EnvError> {
+pub async fn add_to_path(directories: &[String], scope: InstallScope) -> Result<String, EnvError> {
     let current = get_path(scope);
     let mut entries: Vec<String> = path_utils::split_path(&current)
         .into_iter()
@@ -214,9 +221,7 @@ fn open_key(scope: InstallScope, writable: bool) -> Option<RegKey> {
         InstallScope::User => {
             let root = RegKey::predef(HKEY_CURRENT_USER);
             if writable {
-                root.create_subkey(USER_ENV_KEY)
-                    .ok()
-                    .map(|(key, _)| key)
+                root.create_subkey(USER_ENV_KEY).ok().map(|(key, _)| key)
             } else {
                 root.open_subkey(USER_ENV_KEY).ok()
             }
@@ -224,9 +229,7 @@ fn open_key(scope: InstallScope, writable: bool) -> Option<RegKey> {
         InstallScope::System => {
             let root = RegKey::predef(HKEY_LOCAL_MACHINE);
             if writable {
-                root.create_subkey(MACHINE_ENV_KEY)
-                    .ok()
-                    .map(|(key, _)| key)
+                root.create_subkey(MACHINE_ENV_KEY).ok().map(|(key, _)| key)
             } else {
                 root.open_subkey(MACHINE_ENV_KEY).ok()
             }
@@ -262,12 +265,7 @@ fn decode_reg_string(bytes: &[u8]) -> Option<String> {
     String::from_utf16(&units).ok()
 }
 
-fn write_reg_string(
-    key: &RegKey,
-    name: &str,
-    value: &str,
-    expand: bool,
-) -> Result<(), EnvError> {
+fn write_reg_string(key: &RegKey, name: &str, value: &str, expand: bool) -> Result<(), EnvError> {
     let mut bytes = Vec::with_capacity((value.len() + 1) * 2);
     for unit in value.encode_utf16() {
         bytes.extend_from_slice(&unit.to_le_bytes());

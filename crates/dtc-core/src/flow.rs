@@ -197,7 +197,10 @@ pub fn builtin_variables() -> Vec<(String, String)> {
             "TOOLCHAINS".to_string(),
             path_text(DataPaths::toolchains_dir()),
         ),
-        ("DOWNLOADS".to_string(), path_text(DataPaths::downloads_dir())),
+        (
+            "DOWNLOADS".to_string(),
+            path_text(DataPaths::downloads_dir()),
+        ),
         ("FLOWS".to_string(), path_text(DataPaths::flows_dir())),
     ]
 }
@@ -207,12 +210,7 @@ fn path_text(path: PathBuf) -> String {
 }
 
 /// 将 YAML 文本解析为流程配置（宽松解析，校验单独执行）。
-pub fn parse(
-    content: &str,
-    id: &str,
-    file_path: Option<&Path>,
-    builtin: bool,
-) -> FlowConfig {
+pub fn parse(content: &str, id: &str, file_path: Option<&Path>, builtin: bool) -> FlowConfig {
     let raw: Value = match serde_norway::from_str(content) {
         Ok(value) => value,
         Err(error) => {
@@ -321,14 +319,7 @@ fn yaml_text(value: &Value) -> String {
 
 /// 支持的步骤类型。
 pub const SUPPORTED_TYPES: [&str; 8] = [
-    "download",
-    "extract",
-    "run",
-    "path",
-    "env",
-    "mkdir",
-    "copy",
-    "delete",
+    "download", "extract", "run", "path", "env", "mkdir", "copy", "delete",
 ];
 
 /// 各步骤的必填字段。
@@ -508,8 +499,8 @@ fn is_valid_variable_name(name: &str) -> bool {
 
 fn variable_names(input: &str) -> Vec<String> {
     static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let pattern = PATTERN
-        .get_or_init(|| regex::Regex::new(r"\$\{([^}]+)\}").expect("流程变量正则无效"));
+    let pattern =
+        PATTERN.get_or_init(|| regex::Regex::new(r"\$\{([^}]+)\}").expect("流程变量正则无效"));
     pattern
         .captures_iter(input)
         .map(|captures| captures[1].trim().to_string())
@@ -551,8 +542,8 @@ fn expand_known(input: &str, variables: &[(String, String)]) -> String {
 
 fn expand_dollar(input: &str, variables: &[(String, String)]) -> String {
     static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let pattern = PATTERN
-        .get_or_init(|| regex::Regex::new(r"\$\{([^}]+)\}").expect("流程变量正则无效"));
+    let pattern =
+        PATTERN.get_or_init(|| regex::Regex::new(r"\$\{([^}]+)\}").expect("流程变量正则无效"));
     pattern
         .replace_all(input, |captures: &regex::Captures<'_>| {
             let name = captures[1].trim();
@@ -573,10 +564,7 @@ fn collect_strings(value: &Value) -> Vec<String> {
     match value {
         Value::String(text) => vec![text.clone()],
         Value::Sequence(items) => items.iter().flat_map(collect_strings).collect(),
-        Value::Mapping(mapping) => mapping
-            .values()
-            .flat_map(|item| collect_strings(item))
-            .collect(),
+        Value::Mapping(mapping) => mapping.values().flat_map(collect_strings).collect(),
         Value::Tagged(tagged) => collect_strings(&tagged.value),
         _ => Vec::new(),
     }
@@ -748,9 +736,11 @@ fn unique_target(directory: &Path, name: &str) -> PathBuf {
     let sanitized: String = name
         .chars()
         .map(|character| {
-            if matches!(character, '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|') {
-                '-'
-            } else if character.is_whitespace() {
+            if matches!(
+                character,
+                '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|'
+            ) || character.is_whitespace()
+            {
                 '-'
             } else {
                 character
@@ -816,12 +806,7 @@ impl<'a> FlowEngine<'a> {
                     step.name
                 )),
             );
-            context.log(format!(
-                "▶ [{}] {}（{}）",
-                index + 1,
-                step.name,
-                step.kind
-            ));
+            context.log(format!("▶ [{}] {}（{}）", index + 1, step.name, step.kind));
 
             match self
                 .run_step(step, &variables, &runtime_environment, context, base, span)
@@ -852,7 +837,10 @@ impl<'a> FlowEngine<'a> {
     ) -> Result<(), TaskError> {
         match step.kind.as_str() {
             "download" => {
-                let url = resolve(step.get_string("url").unwrap_or_default().as_str(), variables)?;
+                let url = resolve(
+                    step.get_string("url").unwrap_or_default().as_str(),
+                    variables,
+                )?;
                 let destination = path_utils::normalize(&resolve(
                     step.get_string("dest").unwrap_or_default().as_str(),
                     variables,
@@ -923,9 +911,7 @@ impl<'a> FlowEngine<'a> {
                 let allow_failure = step.get_bool("allowFailure", false);
                 context.log(format!("执行：{command} {}", args.join(" ")));
 
-                let mut request = ProcessRequest::new(&command)
-                    .args(args)
-                    .timeout(timeout);
+                let mut request = ProcessRequest::new(&command).args(args).timeout(timeout);
                 request.cwd = cwd;
                 request.extra_env = runtime_environment.to_vec();
                 request.run_in_shell = true;
@@ -955,23 +941,23 @@ impl<'a> FlowEngine<'a> {
                 Ok(())
             }
             "path" => {
-                let action = step.get_string("action").unwrap_or_else(|| "add".to_string());
+                let action = step
+                    .get_string("action")
+                    .unwrap_or_else(|| "add".to_string());
                 let target = path_utils::normalize(&resolve(
                     step.get_string("path").unwrap_or_default().as_str(),
                     variables,
                 )?);
                 let scope = scope_of(step.get_string("scope").as_deref());
                 if scope == crate::models::InstallScope::System {
-                    context.log(format!(
-                        "{} PATH 修改将请求管理员权限",
-                        scope.label()
-                    ));
+                    context.log(format!("{} PATH 修改将请求管理员权限", scope.label()));
                 }
                 if action == "add" {
-                    env::add_to_path(&[target.clone()], scope).await?;
+                    env::add_to_path(std::slice::from_ref(&target), scope).await?;
                     context.success(format!("已加入 {} PATH：{target}", scope.label()));
                 } else {
-                    env::remove_from_path(|entry| path_utils::equals(entry, &target), scope).await?;
+                    env::remove_from_path(|entry| path_utils::equals(entry, &target), scope)
+                        .await?;
                     context.success(format!("已从 {} PATH 移除：{target}", scope.label()));
                 }
                 Ok(())
@@ -988,10 +974,7 @@ impl<'a> FlowEngine<'a> {
                         variables,
                     )?;
                     env::set_variable(&name, &value, scope).await?;
-                    context.success(format!(
-                        "已设置 {} 环境变量 {name}={value}",
-                        scope.label()
-                    ));
+                    context.success(format!("已设置 {} 环境变量 {name}={value}", scope.label()));
                 } else {
                     env::remove_variable(&name, scope).await?;
                     context.success(format!("已删除 {} 环境变量 {name}", scope.label()));
@@ -1093,8 +1076,8 @@ fn expand_dollar_strict(
     missing: &mut Option<String>,
 ) -> String {
     static PATTERN: std::sync::OnceLock<regex::Regex> = std::sync::OnceLock::new();
-    let pattern = PATTERN
-        .get_or_init(|| regex::Regex::new(r"\$\{([^}]+)\}").expect("流程变量正则无效"));
+    let pattern =
+        PATTERN.get_or_init(|| regex::Regex::new(r"\$\{([^}]+)\}").expect("流程变量正则无效"));
     pattern
         .replace_all(input, |captures: &regex::Captures<'_>| {
             let name = captures[1].trim();
