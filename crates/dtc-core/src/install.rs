@@ -6,6 +6,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use crate::addons;
 use crate::detection::{ToolDetector, expand_file_pattern};
 use crate::extensions;
+use crate::mirror_stats;
 use crate::models::{
     ChecksumConfig, ConfigFileSpec, InstallMode, InstallScope, MirrorOption, PackageSource,
     ToolDefinition, render_template, version_variables,
@@ -14,7 +15,7 @@ use crate::shortcut;
 use crate::tasks::{ErrorKind, TaskContext, TaskError};
 use crate::version::VersionResolver;
 use crate::win::archive;
-use crate::win::download::DownloadClient;
+use crate::win::download::{DownloadClient, RetryHandler};
 use crate::win::elevation;
 use crate::win::env;
 use crate::win::hash;
@@ -33,6 +34,8 @@ pub struct InstallRequest<'a> {
     pub download_url: Option<String>,
     /// 自定义镜像地址；仅 `mirror_id` 为 `custom` 时使用。
     pub mirror_url: Option<String>,
+    /// 用户自定义的镜像回退顺序（按镜像 id）；为空时按 YAML 顺序。
+    pub mirror_order: Vec<String>,
     /// 安装后写入的包管理器软件源；为空表示不配置。
     pub package_source: Option<PackageSource>,
     /// 安装完成后需要额外安装的扩展标识。
@@ -96,9 +99,15 @@ impl InstallService {
         let package_install =
             action.mode == InstallMode::Manager && action.manager.as_deref() == Some("npm");
 
-        let candidates = mirror_candidates(tool, &request.mirror_id, request.mirror_url.as_deref());
+        let candidates = mirror_candidates(
+            tool,
+            &request.mirror_id,
+            request.mirror_url.as_deref(),
+            &request.mirror_order,
+        );
         let mut prepared: Option<PreparedArtifact> = None;
         let mut last_error: Option<TaskError> = None;
+        let mut custom_failed = false;
 
         for (index, mirror) in candidates.iter().enumerate() {
             context.check_canceled()?;
@@ -124,11 +133,22 @@ impl InstallService {
             .await
             {
                 Ok(value) => {
+                    record_mirror_outcome(mirror, true, context);
+                    if custom_failed && mirror.id != "custom" {
+                        context.warning(format!(
+                            "自定义镜像不可用，已回退到 {}（{}）",
+                            mirror.name, mirror.base_url
+                        ));
+                    }
                     prepared = Some(value);
                     break;
                 }
                 Err(error) if error.canceled || context.is_canceled() => return Err(error),
                 Err(error) => {
+                    record_mirror_outcome(mirror, false, context);
+                    if mirror.id == "custom" {
+                        custom_failed = true;
+                    }
                     context.warning(format!("下载源 {} 失败：{error}", mirror.name));
                     last_error = Some(error);
                 }
@@ -328,11 +348,12 @@ fn mirror_for(tool: &ToolDefinition, mirror_id: &str) -> MirrorOption {
         .unwrap_or_else(|| tool.default_mirror())
 }
 
-/// 下载源候选：首选用户指定的镜像，失败后按配置顺序回退。
+/// 下载源候选：首选用户指定的镜像，失败后按用户回退顺序（缺省按 YAML 顺序）回退。
 fn mirror_candidates(
     tool: &ToolDefinition,
     mirror_id: &str,
     mirror_url: Option<&str>,
+    mirror_order: &[String],
 ) -> Vec<MirrorOption> {
     let custom_url = mirror_url.map(str::trim).filter(|value| !value.is_empty());
     let selected = match custom_url {
@@ -347,15 +368,50 @@ fn mirror_candidates(
     };
 
     let mut candidates = vec![selected];
-    for mirror in &tool.mirrors {
-        if !candidates
+    candidates.extend(ordered_mirrors(&tool.mirrors, mirror_order, &candidates));
+    candidates
+}
+
+/// 按用户配置的顺序排列剩余镜像；未配置的镜像保持 YAML 顺序排在最后。
+fn ordered_mirrors(
+    mirrors: &[MirrorOption],
+    order: &[String],
+    selected: &[MirrorOption],
+) -> Vec<MirrorOption> {
+    let mut rest: Vec<MirrorOption> = Vec::new();
+    for mirror in mirrors {
+        let duplicated = selected
             .iter()
-            .any(|item| item.base_url.eq_ignore_ascii_case(&mirror.base_url))
-        {
-            candidates.push(mirror.clone());
+            .chain(rest.iter())
+            .any(|item| item.base_url.eq_ignore_ascii_case(&mirror.base_url));
+        if !duplicated {
+            rest.push(mirror.clone());
         }
     }
-    candidates
+    let position = |id: &str| {
+        order
+            .iter()
+            .position(|item| item.trim().eq_ignore_ascii_case(id))
+            .unwrap_or(usize::MAX)
+    };
+    rest.sort_by_key(|mirror| position(&mirror.id));
+    rest
+}
+
+/// 记录镜像尝试结果，并在失败时把累计失败率写进任务日志。
+fn record_mirror_outcome(mirror: &MirrorOption, success: bool, context: &TaskContext) {
+    let Some(stat) = mirror_stats::record(&mirror.id, success) else {
+        return;
+    };
+    if !success {
+        context.log(format!(
+            "下载源 {} 累计失败 {} 次 / 共 {} 次（失败率 {:.0}%）",
+            mirror.name,
+            stat.failures,
+            stat.attempts(),
+            stat.failure_rate() * 100.0
+        ));
+    }
 }
 
 /// 在当前下载源上解析版本、生成地址、下载并校验；失败由调用方切换下一个源。
@@ -495,13 +551,18 @@ async fn prepare_artifact(
             }
         });
 
+        let retry_context = context.clone();
+        let on_retry: RetryHandler = std::sync::Arc::new(move |attempt, reason| {
+            retry_context.warning(format!("下载中断，第 {attempt} 次重试：{reason}"));
+        });
         downloads
-            .download(
+            .download_with_retry(
                 &artifact.url,
                 &destination,
                 Some(reporter),
                 Some(cancel_flag),
                 Duration::from_secs(1800),
+                Some(on_retry),
             )
             .await
             .map_err(TaskError::from)?;
@@ -1655,5 +1716,48 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    fn demo_mirror(id: &str) -> MirrorOption {
+        MirrorOption {
+            id: id.to_string(),
+            name: id.to_string(),
+            base_url: format!("https://{id}.example/dist"),
+            note: None,
+            artifacts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn orders_fallback_mirrors_by_user_preference() {
+        let mirrors = vec![
+            demo_mirror("official"),
+            demo_mirror("tuna"),
+            demo_mirror("npmmirror"),
+        ];
+        let selected = vec![demo_mirror("official")];
+
+        let ordered = ordered_mirrors(
+            &mirrors,
+            &["npmmirror".to_string(), "tuna".to_string()],
+            &selected,
+        );
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|mirror| mirror.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["npmmirror", "tuna"]
+        );
+
+        // 未配置顺序时保持 YAML 顺序；已选镜像不会重复出现。
+        let ordered = ordered_mirrors(&mirrors, &[], &selected);
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|mirror| mirror.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tuna", "npmmirror"]
+        );
     }
 }

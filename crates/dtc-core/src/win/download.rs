@@ -11,6 +11,13 @@ const USER_AGENT: &str = "DTCHelper/0.1 (Windows)";
 
 pub type ProgressHandler = Arc<dyn Fn(u64, Option<u64>) + Send + Sync>;
 pub type CancelFlag = Arc<dyn Fn() -> bool + Send + Sync>;
+/// 重试回调：参数为已重试次数与失败原因，用于任务日志提示。
+pub type RetryHandler = Arc<dyn Fn(u32, &str) + Send + Sync>;
+
+/// 单次下载遇到网络中断时的最大重试次数。
+const MAX_RETRIES: u32 = 3;
+/// 重试基础退避时间，按次数指数增长。
+const RETRY_BASE_DELAY_MS: u64 = 600;
 
 #[derive(Debug)]
 pub enum DownloadError {
@@ -267,7 +274,7 @@ impl DownloadClient {
     /// 下载文件到 `destination`，先写入 `.part` 再重命名。
     ///
     /// 已存在同源 `.part` 时通过 `Range` 续传；取消或网络中断会保留 `.part`，
-    /// 下次下载同一地址时从断点继续。
+    /// 下次下载同一地址时从断点继续。网络中断会自动按指数退避重试。
     pub async fn download(
         &self,
         url: &str,
@@ -276,92 +283,146 @@ impl DownloadClient {
         is_canceled: Option<CancelFlag>,
         timeout: Duration,
     ) -> Result<PathBuf, DownloadError> {
+        self.download_with_retry(url, destination, on_progress, is_canceled, timeout, None)
+            .await
+    }
+
+    /// 与 [`Self::download`] 相同，但可通过 `on_retry` 记录每次重试。
+    pub async fn download_with_retry(
+        &self,
+        url: &str,
+        destination: &Path,
+        on_progress: Option<ProgressHandler>,
+        is_canceled: Option<CancelFlag>,
+        timeout: Duration,
+        on_retry: Option<RetryHandler>,
+    ) -> Result<PathBuf, DownloadError> {
         if let Some(parent) = destination.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
         let part = PathBuf::from(format!("{}.part", destination.display()));
         let marker = PathBuf::from(format!("{}.part.url", destination.display()));
 
-        let mut start = resume_offset(&part, &marker, url).await;
-        let mut response = self
-            .send(url, timeout, false, (start > 0).then_some(start))
-            .await?;
-        if response.status().as_u16() == 416 && start > 0 {
-            // `.part` 比服务器文件还长（换过版本或文件已变更），丢弃后从头下载。
-            let _ = tokio::fs::remove_file(&part).await;
-            let _ = tokio::fs::remove_file(&marker).await;
-            start = 0;
-            response = self.send(url, timeout, false, None).await?;
-        }
-        let status = response.status().as_u16();
-        if status >= 400 {
-            let _ = tokio::fs::remove_file(&part).await;
-            let _ = tokio::fs::remove_file(&marker).await;
-            return Err(DownloadError::Http(format!("下载失败 HTTP {status}")));
-        }
-
-        let resuming = status == 206 && start > 0;
-        if !resuming {
-            start = 0;
-        }
-        let total = if resuming {
-            content_range_total(&response)
-        } else {
-            response.content_length().filter(|value| *value > 0)
-        };
-        let mut file = if resuming {
-            tokio::fs::OpenOptions::new()
-                .create(true)
-                .append(true)
-                .open(&part)
-                .await?
-        } else {
-            tokio::fs::File::create(&part).await?
-        };
-        let _ = tokio::fs::write(&marker, url).await;
-
-        let mut received: u64 = start;
-        if start > 0 {
-            if let Some(handler) = &on_progress {
-                handler(received, total);
-            }
-        }
+        let mut received = resume_offset(&part, &marker, url).await;
+        let mut retries: u32 = 0;
 
         loop {
-            let chunk = match tokio::time::timeout(timeout, response.chunk()).await {
-                Ok(Ok(Some(chunk))) => chunk,
-                Ok(Ok(None)) => break,
-                Ok(Err(error)) => {
-                    // 保留 `.part`，下次从断点续传。
-                    return Err(self.map_request_error(error, url));
-                }
-                Err(_) => {
-                    return Err(DownloadError::Network("下载超时".to_string()));
+            let response = self
+                .send(url, timeout, false, (received > 0).then_some(received))
+                .await;
+            let mut response = match response {
+                Ok(response) => response,
+                Err(error) => {
+                    if !is_retryable(&error)
+                        || !schedule_retry(&mut retries, &error, &on_retry, &is_canceled).await?
+                    {
+                        return Err(error);
+                    }
+                    continue;
                 }
             };
-            if is_canceled.as_ref().map(|flag| flag()).unwrap_or(false) {
-                return Err(DownloadError::Canceled);
-            }
-            if let Err(error) = file.write_all(&chunk).await {
+
+            let status = response.status().as_u16();
+            if status == 416 && received > 0 {
+                // `.part` 比服务器文件还长（换过版本或文件已变更），丢弃后从头下载。
                 let _ = tokio::fs::remove_file(&part).await;
                 let _ = tokio::fs::remove_file(&marker).await;
-                return Err(DownloadError::Io(error.to_string()));
+                received = 0;
+                continue;
             }
-            received += chunk.len() as u64;
-            if let Some(handler) = &on_progress {
-                handler(received, total);
+            if status >= 400 {
+                let _ = tokio::fs::remove_file(&part).await;
+                let _ = tokio::fs::remove_file(&marker).await;
+                return Err(DownloadError::Http(format!("下载失败 HTTP {status}")));
+            }
+
+            let resuming = status == 206 && received > 0;
+            if !resuming {
+                received = 0;
+            }
+            let total = if resuming {
+                content_range_total(&response)
+            } else {
+                response.content_length().filter(|value| *value > 0)
+            };
+            let mut file = if received > 0 {
+                tokio::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&part)
+                    .await?
+            } else {
+                tokio::fs::File::create(&part).await?
+            };
+            let _ = tokio::fs::write(&marker, url).await;
+
+            if received > 0 {
+                if let Some(handler) = &on_progress {
+                    handler(received, total);
+                }
+            }
+
+            let mut failure: Option<DownloadError> = None;
+            loop {
+                let chunk = match tokio::time::timeout(timeout, response.chunk()).await {
+                    Ok(Ok(Some(chunk))) => chunk,
+                    Ok(Ok(None)) => {
+                        // 服务器提前关闭连接时按网络错误重试，避免留下截断文件。
+                        if let Some(expected) = total.filter(|expected| received < *expected) {
+                            failure = Some(DownloadError::Network(format!(
+                                "下载提前结束（已接收 {received} / {expected} 字节）"
+                            )));
+                        }
+                        break;
+                    }
+                    Ok(Err(error)) => {
+                        failure = Some(self.map_request_error(error, url));
+                        break;
+                    }
+                    Err(_) => {
+                        failure = Some(DownloadError::Network("下载超时".to_string()));
+                        break;
+                    }
+                };
+                if is_canceled.as_ref().map(|flag| flag()).unwrap_or(false) {
+                    return Err(DownloadError::Canceled);
+                }
+                if let Err(error) = file.write_all(&chunk).await {
+                    let _ = tokio::fs::remove_file(&part).await;
+                    let _ = tokio::fs::remove_file(&marker).await;
+                    return Err(DownloadError::Io(error.to_string()));
+                }
+                received += chunk.len() as u64;
+                if let Some(handler) = &on_progress {
+                    handler(received, total);
+                }
+            }
+
+            file.flush().await?;
+            drop(file);
+
+            match failure {
+                None => {
+                    if destination.exists() {
+                        tokio::fs::remove_file(destination).await?;
+                    }
+                    tokio::fs::rename(&part, destination).await?;
+                    let _ = tokio::fs::remove_file(&marker).await;
+                    return Ok(destination.to_path_buf());
+                }
+                Some(error) => {
+                    // 保留 `.part`，重试时从断点继续。
+                    if is_canceled.as_ref().map(|flag| flag()).unwrap_or(false) {
+                        return Err(DownloadError::Canceled);
+                    }
+                    if !is_retryable(&error)
+                        || !schedule_retry(&mut retries, &error, &on_retry, &is_canceled).await?
+                    {
+                        return Err(error);
+                    }
+                }
             }
         }
-
-        file.flush().await?;
-        drop(file);
-
-        if destination.exists() {
-            tokio::fs::remove_file(destination).await?;
-        }
-        tokio::fs::rename(&part, destination).await?;
-        let _ = tokio::fs::remove_file(&marker).await;
-        Ok(destination.to_path_buf())
     }
 
     async fn send(
@@ -426,6 +487,52 @@ impl DownloadClient {
         }
         DownloadError::Network(error.to_string())
     }
+}
+
+/// 网络类错误可重试；证书、HTTP 状态与磁盘错误直接失败。
+fn is_retryable(error: &DownloadError) -> bool {
+    matches!(error, DownloadError::Network(_))
+}
+
+/// 第 `retry` 次重试的退避时长：600ms、1.2s、2.4s，最长 4.8s。
+fn retry_delay(retry: u32) -> Duration {
+    let factor = 2_u64.saturating_pow(retry.saturating_sub(1).min(3));
+    Duration::from_millis(RETRY_BASE_DELAY_MS * factor)
+}
+
+/// 记录一次重试并等待退避；达到上限时返回 false，由调用方返回原错误。
+async fn schedule_retry(
+    retries: &mut u32,
+    error: &DownloadError,
+    on_retry: &Option<RetryHandler>,
+    is_canceled: &Option<CancelFlag>,
+) -> Result<bool, DownloadError> {
+    if *retries >= MAX_RETRIES {
+        return Ok(false);
+    }
+    *retries += 1;
+    if let Some(handler) = on_retry {
+        handler(*retries, &error.to_string());
+    }
+    wait_before_retry(retry_delay(*retries), is_canceled).await?;
+    Ok(true)
+}
+
+/// 分片等待退避时长，期间保持对取消操作的响应。
+async fn wait_before_retry(
+    delay: Duration,
+    is_canceled: &Option<CancelFlag>,
+) -> Result<(), DownloadError> {
+    const STEP: Duration = Duration::from_millis(100);
+    let mut waited = Duration::ZERO;
+    while waited < delay {
+        if is_canceled.as_ref().map(|flag| flag()).unwrap_or(false) {
+            return Err(DownloadError::Canceled);
+        }
+        tokio::time::sleep(STEP).await;
+        waited += STEP;
+    }
+    Ok(())
 }
 
 fn build_client(proxy_server: Option<&str>) -> Result<reqwest::Client, DownloadError> {
@@ -505,6 +612,20 @@ pub fn default_destination(url: &str, directory: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn retry_backoff_grows_and_caps() {
+        assert_eq!(retry_delay(1), Duration::from_millis(600));
+        assert_eq!(retry_delay(2), Duration::from_millis(1200));
+        assert_eq!(retry_delay(3), Duration::from_millis(2400));
+        assert_eq!(retry_delay(9), Duration::from_millis(4800));
+
+        assert!(is_retryable(&DownloadError::Network("连接被重置".into())));
+        // HTTP 状态码、证书与磁盘错误不重试。
+        assert!(!is_retryable(&DownloadError::Http("HTTP 404".into())));
+        assert!(!is_retryable(&DownloadError::Certificate("tls".into())));
+        assert!(!is_retryable(&DownloadError::Io("磁盘已满".into())));
+    }
 
     #[tokio::test]
     async fn resumes_only_same_source() {

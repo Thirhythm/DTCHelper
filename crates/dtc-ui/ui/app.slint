@@ -54,6 +54,8 @@ export component AppWindow inherits Window {
 
     // 设置页
     in property <bool> auto-clear-cache: false;
+    in-out property <string> mirror-order: "";
+    in property <string> mirror-stats: "";
     in property <string> cache-text: "";
     in property <string> root-path: "";
     in property <string> config-path: "";
@@ -181,6 +183,7 @@ export component AppWindow inherits Window {
     callback delete-flow();
     callback open-flows-dir();
     callback set-auto-clear(bool);
+    callback set-mirror-order(string);
     callback clear-cache();
     callback open-path(string);
     callback health-check();
@@ -489,6 +492,8 @@ export component AppWindow inherits Window {
                 width: parent.width;
                 height: parent.height;
                 auto-clear-cache: root.auto-clear-cache;
+                mirror-order: root.mirror-order;
+                mirror-stats: root.mirror-stats;
                 cache-text: root.cache-text;
                 root-path: root.root-path;
                 config-path: root.config-path;
@@ -508,6 +513,9 @@ export component AppWindow inherits Window {
                 }
                 set-auto-clear(value) => {
                     root.set-auto-clear(value);
+                }
+                set-mirror-order(value) => {
+                    root.set-mirror-order(value);
                 }
                 open-path(path) => {
                     root.open-path(path);

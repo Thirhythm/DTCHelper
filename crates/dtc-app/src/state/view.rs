@@ -77,6 +77,10 @@ pub(super) fn refresh_settings(ui: &AppWindow, inner: &Arc<Mutex<Inner>>) {
         return;
     };
     ui.set_auto_clear_cache(inner.settings.auto_clear_download_cache);
+    ui.set_mirror_order(SharedString::from(
+        inner.settings.mirror_fallback_order.join(", "),
+    ));
+    ui.set_mirror_stats(SharedString::from(dtc_core::mirror_stats::summary(6)));
     ui.set_cache_text(SharedString::from(cache_text(inner.cache_size)));
     ui.set_root_path(SharedString::from(path_text(DataPaths::root())));
     ui.set_config_path(SharedString::from(path_text(DataPaths::tool_configs_dir())));

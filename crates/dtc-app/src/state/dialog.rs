@@ -950,11 +950,16 @@ impl App {
                     .run(&tool.id, &title, move |context| async move {
                         let downloads = DownloadClient::new()
                             .map_err(|error| TaskError::failed(error.to_string()))?;
+                        let mirror_order = inner
+                            .lock()
+                            .map(|inner| inner.settings.mirror_fallback_order.clone())
+                            .unwrap_or_default();
                         let request = InstallRequest {
                             tool: &task_tool,
                             scope,
                             mirror_id,
                             mirror_url,
+                            mirror_order,
                             version,
                             download_url,
                             package_source,

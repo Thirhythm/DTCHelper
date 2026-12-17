@@ -458,6 +458,12 @@ impl App {
         });
 
         let app = self.clone();
+        ui.on_set_mirror_order(move |value| {
+            let order = parse_mirror_order(value.as_str());
+            app.update_settings(|settings| settings.mirror_fallback_order = order);
+        });
+
+        let app = self.clone();
         ui.on_clear_cache(move || {
             let _ = DataPaths::clear_downloads_cache();
             if let Ok(mut inner) = app.inner.lock() {
@@ -674,9 +680,41 @@ fn assets_dir() -> PathBuf {
         .join("toolchains")
 }
 
+/// 解析设置页输入的回退顺序：逗号/分号/空白分隔，忽略大小写去重。
+fn parse_mirror_order(value: &str) -> Vec<String> {
+    let mut order: Vec<String> = Vec::new();
+    for item in value.split([',', '，', ';', '；', ' ', '\t', '\n']) {
+        let item = item.trim();
+        if item.is_empty() {
+            continue;
+        }
+        if order
+            .iter()
+            .any(|existing| existing.eq_ignore_ascii_case(item))
+        {
+            continue;
+        }
+        order.push(item.to_string());
+    }
+    order
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_mirror_fallback_order() {
+        assert_eq!(
+            parse_mirror_order(" official, tuna，tuna ; npmmirror "),
+            vec![
+                "official".to_string(),
+                "tuna".to_string(),
+                "npmmirror".to_string()
+            ]
+        );
+        assert!(parse_mirror_order("  ").is_empty());
+    }
 
     #[test]
     fn switches_to_next_mirror() {

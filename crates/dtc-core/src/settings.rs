@@ -26,6 +26,8 @@ pub struct Settings {
     pub default_scope: InstallScope,
     pub configure_mirror_env: bool,
     pub auto_clear_download_cache: bool,
+    /// 用户自定义的镜像回退顺序（按镜像 id）；为空时按 YAML 配置顺序。
+    pub mirror_fallback_order: Vec<String>,
 }
 
 impl Default for Settings {
@@ -35,6 +37,7 @@ impl Default for Settings {
             default_scope: InstallScope::User,
             configure_mirror_env: true,
             auto_clear_download_cache: false,
+            mirror_fallback_order: Vec::new(),
         }
     }
 }
@@ -128,6 +131,15 @@ impl Settings {
             .get("autoClearDownloadCache")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        if let Some(order) = value.get("mirrorFallbackOrder").and_then(Value::as_array) {
+            settings.mirror_fallback_order = order
+                .iter()
+                .filter_map(Value::as_str)
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(str::to_string)
+                .collect();
+        }
         settings
     }
 
@@ -148,6 +160,7 @@ impl Settings {
             "defaultScope": self.default_scope.as_str(),
             "configureMirrorEnv": self.configure_mirror_env,
             "autoClearDownloadCache": self.auto_clear_download_cache,
+            "mirrorFallbackOrder": self.mirror_fallback_order,
         })
     }
 }

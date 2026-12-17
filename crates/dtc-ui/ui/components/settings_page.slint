@@ -1,6 +1,6 @@
 ﻿//! 设置页：工具链配置、下载缓存与本地目录入口。
 
-import { Button, CheckBox, ScrollView } from "std-widgets.slint";
+import { Button, CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { PathRow, Section } from "widgets.slint";
 import { HealthRow } from "models.slint";
@@ -58,6 +58,8 @@ component HealthItem inherits HorizontalLayout {
 
 export component SettingsPage inherits Rectangle {
     in property <bool> auto-clear-cache;
+    in-out property <string> mirror-order: "";
+    in property <string> mirror-stats: "";
     in property <string> cache-text;
     in property <string> root-path;
     in property <string> config-path;
@@ -73,6 +75,7 @@ export component SettingsPage inherits Rectangle {
     callback reload();
     callback clear-cache();
     callback set-auto-clear(bool);
+    callback set-mirror-order(string);
     callback open-path(string);
     callback health-check();
     callback health-fix(int);
@@ -148,6 +151,52 @@ export component SettingsPage inherits Rectangle {
                                 toggled => {
                                     root.set-auto-clear(auto-check.checked);
                                 }
+                            }
+                        }
+
+                        Section {
+                            vertical-stretch: 0;
+                            title: "下载源";
+
+                            HorizontalLayout {
+                                height: 32px;
+                                vertical-stretch: 0;
+                                spacing: 8px;
+
+                                Text {
+                                    text: "回退顺序";
+                                    color: Theme.muted-color;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                LineEdit {
+                                    width: 260px;
+                                    text <=> root.mirror-order;
+                                    placeholder-text: "镜像 id，逗号分隔，如 npmmirror, tuna";
+                                    accepted(value) => {
+                                        root.set-mirror-order(value);
+                                    }
+                                }
+                                Rectangle { }
+                                Button {
+                                    text: "保存";
+                                    clicked => {
+                                        root.set-mirror-order(root.mirror-order);
+                                    }
+                                }
+                                Button {
+                                    text: "重置";
+                                    clicked => {
+                                        root.set-mirror-order("");
+                                    }
+                                }
+                            }
+
+                            Text {
+                                text: root.mirror-stats == "" ? "暂无镜像尝试记录" : root.mirror-stats;
+                                color: Theme.muted-color;
+                                font-size: 12px;
+                                wrap: word-wrap;
                             }
                         }
 

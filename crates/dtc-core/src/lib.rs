@@ -10,6 +10,7 @@ pub mod flow;
 pub mod health;
 pub mod install;
 pub mod logging;
+pub mod mirror_stats;
 pub mod models;
 pub mod registry;
 pub mod settings;
