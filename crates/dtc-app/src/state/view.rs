@@ -1,6 +1,17 @@
 //! 列表与设置页的模型构建、布局列数与图标解码。
 
 use super::*;
+use slint::Model;
+
+thread_local! {
+    /// 首页与安装页的行模型。刷新时沿用同一模型实例，避免 ListView 重置滚动状态。
+    static ROW_MODELS: RefCell<Option<RowModels>> = const { RefCell::new(None) };
+}
+
+struct RowModels {
+    home: ModelRc<ListRow>,
+    install: ModelRc<ListRow>,
+}
 
 impl App {
     /// 按窗口宽度计算每行卡片列数；列数变化时重排列数据。
@@ -109,12 +120,91 @@ pub(super) fn refresh_rows(ui: &AppWindow, inner: &Arc<Mutex<Inner>>) {
     let install_rows = build_rows(&inner, false);
     let home_rows = build_rows(&inner, true);
     ui.set_home_empty(home_rows.is_empty());
-    ui.set_home_rows(ModelRc::new(VecModel::from(home_rows)));
     // 搜索或筛选后一个工具都没有时，单独给安装页一个空状态提示。
     let has_tool_group = install_rows.iter().any(|row| row.kind == 0);
     let filtered = !inner.search_text.is_empty() || inner.installed_only;
     ui.set_install_empty(!has_tool_group && filtered);
-    ui.set_install_rows(ModelRc::new(VecModel::from(install_rows)));
+
+    let (home, install) = ROW_MODELS.with(|models| {
+        let mut models = models.borrow_mut();
+        let models = models.get_or_insert_with(|| RowModels {
+            home: ModelRc::new(VecModel::from(Vec::<ListRow>::new())),
+            install: ModelRc::new(VecModel::from(Vec::<ListRow>::new())),
+        });
+        sync_row_model(&models.home, home_rows);
+        sync_row_model(&models.install, install_rows);
+        (models.home.clone(), models.install.clone())
+    });
+    if ui.get_home_rows() != home {
+        ui.set_home_rows(home);
+    }
+    if ui.get_install_rows() != install {
+        ui.set_install_rows(install);
+    }
+}
+
+/// 就地更新行模型：结构不变时逐行写入数据。
+/// 整体替换模型会让 ListView 清空内部布局状态（偏移、行高缓存），下载进度这类高频刷新
+/// 会导致列表跳动并无法滚动，因此只在行结构真的变化时才整体替换。
+fn sync_row_model(model: &ModelRc<ListRow>, rows: Vec<ListRow>) {
+    let Some(vec_model) = model.as_any().downcast_ref::<VecModel<ListRow>>() else {
+        return;
+    };
+    let same_shape = vec_model.row_count() == rows.len()
+        && rows.iter().enumerate().all(|(index, next)| {
+            vec_model
+                .row_data(index)
+                .is_some_and(|current| same_row_shape(&current, next))
+        });
+    if !same_shape {
+        vec_model.set_vec(rows);
+        return;
+    }
+    for (index, next) in rows.into_iter().enumerate() {
+        let Some(current) = vec_model.row_data(index) else {
+            continue;
+        };
+        sync_tool_rows(&current.tools, &next.tools);
+        if current.kind != next.kind
+            || current.title != next.title
+            || current.count != next.count
+            || current.expanded != next.expanded
+        {
+            vec_model.set_row_data(
+                index,
+                ListRow {
+                    kind: next.kind,
+                    title: next.title,
+                    count: next.count,
+                    expanded: next.expanded,
+                    tools: current.tools.clone(),
+                },
+            );
+        }
+    }
+}
+
+/// 行的类型、工具数量与工具顺序都一致时，才可以原地更新而不重建行。
+fn same_row_shape(current: &ListRow, next: &ListRow) -> bool {
+    current.kind == next.kind
+        && current.tools.row_count() == next.tools.row_count()
+        && (0..next.tools.row_count()).all(|index| {
+            current.tools.row_data(index).map(|row| row.id)
+                == next.tools.row_data(index).map(|row| row.id)
+        })
+}
+
+/// 单个工具卡片就地更新，仅写入有变化的行。
+fn sync_tool_rows(current: &ModelRc<ToolRow>, next: &ModelRc<ToolRow>) {
+    for index in 0..next.row_count() {
+        let Some(next_row) = next.row_data(index) else {
+            continue;
+        };
+        if current.row_data(index).is_some_and(|row| row == next_row) {
+            continue;
+        }
+        current.set_row_data(index, next_row);
+    }
 }
 
 pub(super) fn build_rows(inner: &Inner, only_installed: bool) -> Vec<ListRow> {
