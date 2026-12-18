@@ -7,6 +7,7 @@ use std::time::Duration;
 use tokio::task::JoinSet;
 
 use crate::models::{InstallScope, ToolDefinition};
+use crate::version_cache::LatestVersions;
 use crate::win::path_utils;
 use crate::win::paths::DataPaths;
 use crate::win::process::{self, ProcessRequest};
@@ -76,6 +77,16 @@ impl ToolDetector {
         tools: &[ToolDefinition],
         on_result: Option<DetectCallback>,
     ) -> Vec<ToolchainInfo> {
+        Self::detect_all_with_latest(tools, &LatestVersions::new(), on_result).await
+    }
+
+    /// 与 [`Self::detect_all`] 相同，但用在线最新版本判断是否可升级；
+    /// 缺少在线版本时回退到配置中的 `version.fallback`。
+    pub async fn detect_all_with_latest(
+        tools: &[ToolDefinition],
+        latest: &LatestVersions,
+        on_result: Option<DetectCallback>,
+    ) -> Vec<ToolchainInfo> {
         if tools.is_empty() {
             return Vec::new();
         }
@@ -85,7 +96,8 @@ impl ToolDetector {
 
         for tool in tools {
             let candidates = locate(tool);
-            let info = info_from_location(tool, &candidates);
+            let recommended = latest_version_for(tool, latest);
+            let info = info_from_location(tool, &candidates, recommended.as_deref());
             if let Some(callback) = &on_result {
                 callback(info.clone());
             }
@@ -114,8 +126,9 @@ impl ToolDetector {
                 };
                 let tool = tools[index].clone();
                 let candidates = locations[index].clone();
+                let recommended = latest_version_for(&tool, latest);
                 set.spawn(async move {
-                    let (info, error) = probe(&tool, &candidates).await;
+                    let (info, error) = probe(&tool, &candidates, recommended.as_deref()).await;
                     (index, info, error)
                 });
                 active += 1;
@@ -148,15 +161,29 @@ impl ToolDetector {
 
     /// 单个工具的完整检测（定位 + 版本探测）。
     pub async fn detect(tool: &ToolDefinition) -> ToolchainInfo {
+        Self::detect_with_latest(tool, &LatestVersions::new()).await
+    }
+
+    /// 单个工具的完整检测，可传入在线最新版本用于判断是否可升级。
+    pub async fn detect_with_latest(
+        tool: &ToolDefinition,
+        latest: &LatestVersions,
+    ) -> ToolchainInfo {
         let candidates = locate(tool);
-        let info = info_from_location(tool, &candidates);
+        let recommended = latest_version_for(tool, latest);
+        let info = info_from_location(tool, &candidates, recommended.as_deref());
         if !info.is_installed() || !tool.detect_version || info.version.is_some() {
             return info;
         }
-        let (probed, error) = probe(tool, &candidates).await;
+        let (probed, error) = probe(tool, &candidates, recommended.as_deref()).await;
         probed.unwrap_or_else(|| {
             ToolchainInfo::missing(tool, error.as_deref().unwrap_or("未检测到安装"))
         })
+    }
+
+    /// 仅通过文件系统定位判断是否已安装，不执行版本探测（用于安装前状态快照）。
+    pub fn installed_location(tool: &ToolDefinition) -> Option<String> {
+        locate(tool).into_iter().next()
     }
 
     /// 受管安装的版本号（current.txt）。
@@ -195,7 +222,11 @@ fn locate(tool: &ToolDefinition) -> Vec<String> {
     result
 }
 
-fn info_from_location(tool: &ToolDefinition, candidates: &[String]) -> ToolchainInfo {
+fn info_from_location(
+    tool: &ToolDefinition,
+    candidates: &[String],
+    latest: Option<&str>,
+) -> ToolchainInfo {
     let Some(path) = candidates.first() else {
         return ToolchainInfo::missing(tool, "未检测到安装");
     };
@@ -210,7 +241,7 @@ fn info_from_location(tool: &ToolDefinition, candidates: &[String]) -> Toolchain
     };
     let outdated = version
         .as_ref()
-        .map(|value| is_outdated(tool, value))
+        .map(|value| is_outdated(tool, value, latest))
         .unwrap_or(false);
 
     ToolchainInfo {
@@ -221,8 +252,7 @@ fn info_from_location(tool: &ToolDefinition, candidates: &[String]) -> Toolchain
             ToolchainState::Installed
         },
         message: if outdated {
-            tool.fallback_version()
-                .map(|version| format!("可升级到 {version}"))
+            upgrade_message(tool, latest)
         } else {
             None
         },
@@ -235,6 +265,7 @@ fn info_from_location(tool: &ToolDefinition, candidates: &[String]) -> Toolchain
 async fn probe(
     tool: &ToolDefinition,
     candidates: &[String],
+    latest: Option<&str>,
 ) -> (Option<ToolchainInfo>, Option<String>) {
     let mut first_error: Option<String> = None;
 
@@ -259,7 +290,7 @@ async fn probe(
             continue;
         };
 
-        let outdated = is_outdated(tool, &version);
+        let outdated = is_outdated(tool, &version, latest);
         return (
             Some(ToolchainInfo {
                 tool: tool.clone(),
@@ -269,8 +300,7 @@ async fn probe(
                     ToolchainState::Installed
                 },
                 message: if outdated {
-                    tool.fallback_version()
-                        .map(|item| format!("可升级到 {item}"))
+                    upgrade_message(tool, latest)
                 } else {
                     None
                 },
@@ -378,11 +408,53 @@ fn parse_version(tool: &ToolDefinition, output: &str) -> Option<String> {
     Some(value.trim().to_string())
 }
 
-fn is_outdated(tool: &ToolDefinition, version: &str) -> bool {
-    let Some(recommended) = tool.fallback_version() else {
+fn latest_version_for(tool: &ToolDefinition, latest: &LatestVersions) -> Option<String> {
+    latest
+        .get(&tool.id)
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+fn recommended_version<'a>(tool: &'a ToolDefinition, latest: Option<&'a str>) -> Option<&'a str> {
+    latest
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .or_else(|| tool.fallback_version())
+}
+
+fn upgrade_message(tool: &ToolDefinition, latest: Option<&str>) -> Option<String> {
+    recommended_version(tool, latest).map(|version| format!("可升级到 {version}"))
+}
+
+fn is_outdated(tool: &ToolDefinition, version: &str, latest: Option<&str>) -> bool {
+    let Some(recommended) = recommended_version(tool, latest) else {
         return false;
     };
     crate::version::compare_versions(version, recommended) < 0
+}
+
+/// 在线最新版本更新后，重新计算已安装工具的可升级状态。
+pub fn apply_latest_versions(infos: &mut [ToolchainInfo], latest: &LatestVersions) {
+    for info in infos.iter_mut() {
+        if !info.is_installed() {
+            continue;
+        }
+        let Some(version) = info.version.clone() else {
+            continue;
+        };
+        let recommended = latest_version_for(&info.tool, latest);
+        let outdated = is_outdated(&info.tool, &version, recommended.as_deref());
+        info.state = if outdated {
+            ToolchainState::Outdated
+        } else {
+            ToolchainState::Installed
+        };
+        info.message = if outdated {
+            upgrade_message(&info.tool, recommended.as_deref())
+        } else {
+            None
+        };
+    }
 }
 
 fn source_label(executable_path: &str) -> String {
@@ -464,4 +536,67 @@ fn walk_pattern(parts: &[&str], index: usize, current: String, results: &mut Vec
         format!("{current}\\{part}")
     };
     walk_pattern(parts, index + 1, next, results);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::registry::ToolRegistry;
+
+    fn node_tool() -> ToolDefinition {
+        let assets = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("toolchains");
+        let registry = ToolRegistry::load(&assets, None);
+        let mut tool = registry.by_id("node").expect("应存在 node 配置").clone();
+        tool.version.fallback = Some("20.0.0".to_string());
+        tool
+    }
+
+    #[test]
+    fn compares_against_online_latest_before_static_fallback() {
+        let tool = node_tool();
+        // 没有在线版本时回退静态 fallback。
+        assert!(is_outdated(&tool, "19.0.0", None));
+        assert!(!is_outdated(&tool, "20.0.0", None));
+        // 在线版本高于 fallback 时以在线版本为准。
+        assert!(is_outdated(&tool, "20.0.0", Some("21.0.0")));
+        assert!(!is_outdated(&tool, "21.0.0", Some("21.0.0")));
+        assert_eq!(
+            upgrade_message(&tool, Some("21.0.0")).as_deref(),
+            Some("可升级到 21.0.0")
+        );
+        assert_eq!(
+            upgrade_message(&tool, None).as_deref(),
+            Some("可升级到 20.0.0")
+        );
+        // 在线版本低于静态 fallback 时也不回退，避免误报可升级。
+        assert!(!is_outdated(&tool, "20.0.0", Some("19.0.0")));
+    }
+
+    #[test]
+    fn applies_latest_versions_to_detected_infos() {
+        let tool = node_tool();
+        let mut infos = vec![ToolchainInfo {
+            tool: tool.clone(),
+            state: ToolchainState::Installed,
+            version: Some("20.0.0".to_string()),
+            executable_path: None,
+            source: None,
+            message: None,
+        }];
+
+        let mut latest = LatestVersions::new();
+        latest.insert("node".to_string(), "21.0.0".to_string());
+        apply_latest_versions(&mut infos, &latest);
+        assert_eq!(infos[0].state, ToolchainState::Outdated);
+        assert_eq!(infos[0].message.as_deref(), Some("可升级到 21.0.0"));
+
+        latest.insert("node".to_string(), "20.0.0".to_string());
+        apply_latest_versions(&mut infos, &latest);
+        assert_eq!(infos[0].state, ToolchainState::Installed);
+        assert!(infos[0].message.is_none());
+    }
 }

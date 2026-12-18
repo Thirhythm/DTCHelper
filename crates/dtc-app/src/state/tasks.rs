@@ -1,4 +1,4 @@
-//! 任务取消、失败重试与换源重试，以及任务中心模型刷新。
+//! 任务取消、失败重试、换源重试与提权重试，以及任务中心模型刷新。
 
 use super::*;
 
@@ -7,7 +7,7 @@ impl App {
         self.queue.cancel(id);
     }
 
-    /// 重试失败/取消的任务；`mode == 1` 表示切换下载源后重试。
+    /// 重试失败/取消的任务；`mode`：0 直接重试，1 换源重试，2 提权重试。
     pub(super) fn retry_task(&self, id: &str, mode: i32) {
         let action = {
             let Ok(inner) = self.inner.lock() else {
@@ -27,15 +27,14 @@ impl App {
 
         match action {
             RetryAction::Install(step) => {
-                let step = if mode == 1 {
-                    match next_mirror_step(*step) {
-                        Some(step) => step,
-                        None => return,
-                    }
-                } else {
-                    *step
+                let step = match mode {
+                    1 => next_mirror_step(*step),
+                    2 => elevated_step(*step),
+                    _ => Some(*step),
                 };
-                self.spawn_install_steps(vec![step]);
+                if let Some(step) = step {
+                    self.spawn_install_steps(vec![step]);
+                }
             }
             RetryAction::Flow(flow_id) => {
                 if let Ok(mut inner) = self.inner.lock() {
@@ -115,26 +114,59 @@ pub(super) fn refresh_tasks(ui: &AppWindow, inner: &Arc<Mutex<Inner>>) {
         .as_ref()
         .and_then(|id| inner.tasks.iter().find(|task| &task.id == id));
 
-    let (retryable, can_switch_source) = match (
-        selected,
-        selected_id.as_ref().and_then(|id| inner.retry.get(id)),
-    ) {
-        (Some(task), Some(action))
-            if matches!(task.status, TaskStatus::Failed | TaskStatus::Canceled) =>
-        {
-            let can_switch_source = match action {
-                RetryAction::Install(step) => {
-                    next_mirror_index(&step.tool, &step.mirror_id, step.mirror_url.as_deref())
+    let (retryable, can_switch_source, can_elevate_retry, preferred_action) = {
+        let retryable = matches!(
+            selected,
+            Some(task) if matches!(task.status, TaskStatus::Failed | TaskStatus::Canceled)
+        ) && selected_id
+            .as_ref()
+            .is_some_and(|id| inner.retry.contains_key(id));
+        let action = selected_id.as_ref().and_then(|id| inner.retry.get(id));
+        let can_switch_source = retryable
+            && matches!(
+                action,
+                Some(RetryAction::Install(step))
+                    if next_mirror_index(&step.tool, &step.mirror_id, step.mirror_url.as_deref())
                         .is_some()
-                }
-                _ => false,
-            };
-            (true, can_switch_source)
-        }
-        _ => (false, false),
+            );
+        let failed = selected.is_some_and(|task| task.status == TaskStatus::Failed);
+        let can_elevate_retry = retryable
+            && failed
+            && matches!(
+                action,
+                Some(RetryAction::Install(step)) if supports_elevated_retry(step)
+            );
+        let preferred_action = match selected.filter(|_| failed) {
+            Some(task) => task
+                .error_kind
+                .map(|kind| kind.recommended_action())
+                .unwrap_or(RecommendedAction::Retry),
+            None => RecommendedAction::Retry,
+        };
+        (
+            retryable,
+            can_switch_source,
+            can_elevate_retry,
+            preferred_action,
+        )
     };
+    let recommended = resolve_recommended_action(
+        preferred_action,
+        can_switch_source,
+        can_elevate_retry,
+        retryable,
+    );
     ui.set_selected_task_retryable(retryable);
     ui.set_selected_task_can_switch_source(can_switch_source);
+    ui.set_selected_task_can_elevate_retry(can_elevate_retry);
+    ui.set_selected_task_recommended_action(recommended_code(recommended));
+    let recommendation = match recommended {
+        Some(action @ (RecommendedAction::SwitchSource | RecommendedAction::Elevate)) => {
+            format!("建议：{}", action.label())
+        }
+        _ => String::new(),
+    };
+    ui.set_selected_task_recommendation(SharedString::from(recommendation));
 
     match selected {
         Some(task) => {
@@ -208,4 +240,66 @@ pub(super) fn next_mirror_step(mut step: InstallStep) -> Option<InstallStep> {
     step.mirror_url = None;
     step.download_url = None;
     Some(step)
+}
+
+/// 用户级安装步骤是否可以通过切换系统级（UAC 提权）重试。
+fn supports_elevated_retry(step: &InstallStep) -> bool {
+    if step.scope != InstallScope::User {
+        return false;
+    }
+    let Some(action) = step.tool.install_for(InstallScope::System) else {
+        return false;
+    };
+    match action.mode {
+        InstallMode::Installer => {
+            step.tool.artifact_for(InstallScope::System).is_some()
+                || step.tool.mirrors.iter().any(|mirror| {
+                    mirror
+                        .artifacts
+                        .iter()
+                        .any(|(scope, _)| *scope == InstallScope::System)
+                })
+        }
+        // 仅 rustup 系统级安装会通过提权脚本执行；npm 全局安装沿用用户环境，提权无效。
+        InstallMode::Manager => action.manager.as_deref() == Some("rustup"),
+        InstallMode::Portable => false,
+    }
+}
+
+/// 提权重试：把用户级安装步骤升级为系统级（由安装编排请求 UAC）。
+pub(super) fn elevated_step(mut step: InstallStep) -> Option<InstallStep> {
+    if !supports_elevated_retry(&step) {
+        return None;
+    }
+    step.scope = InstallScope::System;
+    // 版本列表给出的精确地址对应原范围产物，切换后按系统级模板重建。
+    step.download_url = None;
+    Some(step)
+}
+
+/// 依据错误类型偏好与当前任务可用的操作确定推荐动作。
+pub(super) fn resolve_recommended_action(
+    preferred: RecommendedAction,
+    can_switch_source: bool,
+    can_elevate_retry: bool,
+    retryable: bool,
+) -> Option<RecommendedAction> {
+    if !retryable {
+        return None;
+    }
+    match preferred {
+        RecommendedAction::SwitchSource if can_switch_source => Some(preferred),
+        RecommendedAction::Elevate if can_elevate_retry => Some(preferred),
+        _ => Some(RecommendedAction::Retry),
+    }
+}
+
+/// 推荐动作对应的界面编码：0 无，1 重试，2 换源重试，3 提权重试。
+fn recommended_code(action: Option<RecommendedAction>) -> i32 {
+    match action {
+        Some(RecommendedAction::Retry) => 1,
+        Some(RecommendedAction::SwitchSource) => 2,
+        Some(RecommendedAction::Elevate) => 3,
+        None => 0,
+    }
 }

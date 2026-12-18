@@ -29,6 +29,8 @@ export component InstallDialog inherits Rectangle {
     in property <bool> dialog-custom-visible;
     in-out property <string> dialog-custom-url;
     in property <string> dialog-custom-error;
+    in property <string> dialog-custom-probe;
+    in property <bool> dialog-custom-probe-error;
 
     in property <bool> dialog-package-visible;
     in property <[string]> dialog-package-labels;
@@ -251,6 +253,13 @@ export component InstallDialog inherits Rectangle {
                                     if root.dialog-custom-visible && root.dialog-custom-error != "" : Text {
                                         text: root.dialog-custom-error;
                                         color: Theme.danger-color;
+                                        font-size: 12px;
+                                        wrap: word-wrap;
+                                        vertical-stretch: 0;
+                                    }
+                                    if root.dialog-custom-visible && root.dialog-custom-probe != "" : Text {
+                                        text: root.dialog-custom-probe;
+                                        color: root.dialog-custom-probe-error ? Theme.warning-color : Theme.muted-color;
                                         font-size: 12px;
                                         wrap: word-wrap;
                                         vertical-stretch: 0;

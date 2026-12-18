@@ -13,9 +13,10 @@ use dtc_core::install::{InstallRequest, InstallService};
 use dtc_core::models::{Category, InstallMode, InstallScope, PackageSource, ToolDefinition};
 use dtc_core::registry::ToolRegistry;
 use dtc_core::settings::Settings;
-use dtc_core::tasks::{TaskError, TaskQueue, TaskSnapshot, TaskStatus};
+use dtc_core::tasks::{RecommendedAction, TaskError, TaskQueue, TaskSnapshot, TaskStatus};
 use dtc_core::uninstall::{UninstallRequest, UninstallService};
 use dtc_core::version::{VersionEntry, VersionResolver};
+use dtc_core::version_cache::{LatestVersions, VersionCache};
 use dtc_core::win::download::DownloadClient;
 use dtc_core::win::path_utils;
 use dtc_core::win::paths::DataPaths;
@@ -31,6 +32,7 @@ mod health;
 mod icons;
 mod tasks;
 mod uninstall;
+mod versions;
 mod view;
 
 use dialog::*;
@@ -103,6 +105,10 @@ struct PendingInstall {
     mirror_index: usize,
     custom_url: String,
     custom_error: String,
+    custom_probe: String,
+    custom_probe_error: bool,
+    /// 自定义地址探测请求序号，用于丢弃过期结果。
+    custom_probe_request: u64,
     package_ids: Vec<Option<String>>,
     package_index: usize,
     versions: Vec<VersionEntry>,
@@ -179,6 +185,8 @@ struct Inner {
     sort_by_name: bool,
     /// 工具品牌图标 SVG 字节（磁盘缓存或网络下载结果）。
     icons: HashMap<String, Vec<u8>>,
+    /// 在线最新版本（工具 id → 版本号），缺失时检测回退静态 fallback。
+    latest_versions: LatestVersions,
     /// 安装对话框代次，避免上一次打开对话框的异步结果污染新对话框。
     dialog_generation: u64,
     /// 任务 id → 重试方式。
@@ -196,6 +204,7 @@ pub struct App {
     runtime: tokio::runtime::Handle,
     inner: Arc<Mutex<Inner>>,
     queue: Arc<TaskQueue>,
+    version_cache: VersionCache,
 }
 
 impl App {
@@ -221,6 +230,7 @@ impl App {
             installed_only: false,
             sort_by_name: false,
             icons: HashMap::new(),
+            latest_versions: LatestVersions::new(),
             dialog_generation: 0,
             retry: HashMap::new(),
             health_issues: Vec::new(),
@@ -253,6 +263,7 @@ impl App {
             runtime,
             inner,
             queue: Arc::new(TaskQueue::new(Some(sink))),
+            version_cache: VersionCache::default_cache(),
         }
     }
 
@@ -266,6 +277,7 @@ impl App {
             inner.cache_size = DataPaths::downloads_cache_size();
             inner.infos.clear();
             inner.flows = flow::load_flows(&DataPaths::flows_dir());
+            inner.latest_versions = self.version_cache.fresh_latest_map(inner.registry.tools());
             load_cached_icons(&mut inner);
         }
         self.bind_callbacks();
@@ -366,8 +378,13 @@ impl App {
             if let Ok(mut inner) = app.inner.lock() {
                 if let Some(pending) = inner.pending.as_mut() {
                     pending.custom_url = value.to_string();
+                    pending.custom_error.clear();
                 }
             }
+            if let Some(ui) = app.ui.upgrade() {
+                ui.set_dialog_custom_error(SharedString::default());
+            }
+            app.probe_custom_mirror(Duration::from_millis(450));
         });
 
         let app = self.clone();
@@ -576,6 +593,7 @@ impl App {
             let builtin = assets_dir();
             inner.registry = ToolRegistry::load(&builtin, Some(&DataPaths::tool_configs_dir()));
             inner.infos.clear();
+            inner.latest_versions = self.version_cache.fresh_latest_map(inner.registry.tools());
             load_cached_icons(&mut inner);
         }
         if let Some(ui) = self.ui.upgrade() {
@@ -598,9 +616,12 @@ impl App {
         }
 
         self.runtime.spawn(async move {
-            let tools: Vec<ToolDefinition> = {
+            let (tools, latest): (Vec<ToolDefinition>, LatestVersions) = {
                 let inner = app.inner.lock().expect("状态锁");
-                inner.registry.tools().to_vec()
+                (
+                    inner.registry.tools().to_vec(),
+                    inner.latest_versions.clone(),
+                )
             };
 
             let callback_app = app.clone();
@@ -624,7 +645,7 @@ impl App {
                 });
             });
 
-            let _ = ToolDetector::detect_all(&tools, Some(callback)).await;
+            let _ = ToolDetector::detect_all_with_latest(&tools, &latest, Some(callback)).await;
             let inner = app.inner.clone();
             let ui = app.ui.clone();
             let _ = slint::invoke_from_event_loop(move || {
@@ -632,6 +653,7 @@ impl App {
                     refresh_rows(&ui, &inner);
                 }
             });
+            app.refresh_latest_versions();
         });
     }
 
@@ -751,5 +773,99 @@ mod tests {
             .find(|tool| tool.mirrors.len() == 1)
             .expect("应存在单镜像工具");
         assert_eq!(next_mirror_index(tool, &tool.mirrors[0].id, None), None);
+    }
+
+    fn install_step(tool: &ToolDefinition, scope: InstallScope) -> InstallStep {
+        InstallStep {
+            tool: tool.clone(),
+            scope,
+            mirror_id: tool.default_mirror().id,
+            mirror_url: None,
+            version: None,
+            download_url: Some("https://example.com/artifact".to_string()),
+            package_source: None,
+            extensions: Vec::new(),
+            addons: Vec::new(),
+            create_desktop_shortcut: false,
+            editor: None,
+            editor_extensions: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn elevates_user_install_step_to_system() {
+        let registry = ToolRegistry::load(&assets_dir(), None);
+
+        let node = registry.by_id("node").expect("应存在 node 配置");
+        let elevated =
+            elevated_step(install_step(node, InstallScope::User)).expect("node 应支持提权重试");
+        assert_eq!(elevated.scope, InstallScope::System);
+        assert!(
+            elevated.download_url.is_none(),
+            "切换系统级后应丢弃用户级下载地址"
+        );
+        assert!(
+            elevated_step(install_step(node, InstallScope::System)).is_none(),
+            "已是系统级时不再提供提权重试"
+        );
+
+        let rust = registry.by_id("rust").expect("应存在 rust 配置");
+        assert!(
+            elevated_step(install_step(rust, InstallScope::User)).is_some(),
+            "rustup 管理器支持系统级提权安装"
+        );
+
+        let bun = registry.by_id("bun").expect("应存在 bun 配置");
+        assert!(
+            elevated_step(install_step(bun, InstallScope::User)).is_none(),
+            "仅便携式安装的工具不支持提权重试"
+        );
+
+        let claude = registry
+            .by_id("claude-code")
+            .expect("应存在 claude-code 配置");
+        assert!(
+            elevated_step(install_step(claude, InstallScope::User)).is_none(),
+            "npm 全局安装不通过 UAC 提权"
+        );
+    }
+
+    #[test]
+    fn picks_recommended_action_by_error_and_capability() {
+        use dtc_core::tasks::ErrorKind;
+
+        assert_eq!(
+            resolve_recommended_action(
+                ErrorKind::Permission.recommended_action(),
+                false,
+                true,
+                true
+            ),
+            Some(RecommendedAction::Elevate)
+        );
+        assert_eq!(
+            resolve_recommended_action(
+                ErrorKind::Permission.recommended_action(),
+                true,
+                false,
+                true
+            ),
+            Some(RecommendedAction::Retry),
+            "无法提权时应回退为重试"
+        );
+        assert_eq!(
+            resolve_recommended_action(ErrorKind::Network.recommended_action(), true, true, true),
+            Some(RecommendedAction::SwitchSource)
+        );
+        assert_eq!(
+            resolve_recommended_action(ErrorKind::Network.recommended_action(), false, true, true),
+            Some(RecommendedAction::Retry),
+            "没有其他镜像时应回退为重试"
+        );
+        assert_eq!(
+            resolve_recommended_action(RecommendedAction::Retry, true, true, false),
+            None,
+            "不可重试的任务不应给出推荐操作"
+        );
     }
 }

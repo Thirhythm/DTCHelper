@@ -18,5 +18,6 @@ pub mod shortcut;
 pub mod tasks;
 pub mod uninstall;
 pub mod version;
+pub mod version_cache;
 pub mod win;
 pub mod yaml;

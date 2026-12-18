@@ -88,6 +88,10 @@ export component AppWindow inherits Window {
     in property <bool> selected-task-active: false;
     in property <bool> selected-task-retryable: false;
     in property <bool> selected-task-can-switch-source: false;
+    in property <bool> selected-task-can-elevate-retry: false;
+    // 推荐操作：0 无，1 重试，2 换源重试，3 提权重试
+    in property <int> selected-task-recommended-action: 0;
+    in property <string> selected-task-recommendation: "";
     in property <[LogRowUI]> selected-task-logs: [];
 
     // 安装对话框（三步向导）
@@ -113,6 +117,8 @@ export component AppWindow inherits Window {
     in property <bool> dialog-custom-visible: false;
     in-out property <string> dialog-custom-url: "";
     in property <string> dialog-custom-error: "";
+    in property <string> dialog-custom-probe: "";
+    in property <bool> dialog-custom-probe-error: false;
 
     in property <bool> dialog-package-visible: false;
     in property <[string]> dialog-package-labels: [];
@@ -653,6 +659,8 @@ export component AppWindow inherits Window {
         dialog-custom-visible: root.dialog-custom-visible;
         dialog-custom-url <=> root.dialog-custom-url;
         dialog-custom-error: root.dialog-custom-error;
+        dialog-custom-probe: root.dialog-custom-probe;
+        dialog-custom-probe-error: root.dialog-custom-probe-error;
         dialog-package-visible: root.dialog-package-visible;
         dialog-package-labels: root.dialog-package-labels;
         dialog-package-index <=> root.dialog-package-index;
@@ -748,6 +756,9 @@ export component AppWindow inherits Window {
         selected-task-active: root.selected-task-active;
         selected-task-retryable: root.selected-task-retryable;
         selected-task-can-switch-source: root.selected-task-can-switch-source;
+        selected-task-can-elevate-retry: root.selected-task-can-elevate-retry;
+        selected-task-recommended-action: root.selected-task-recommended-action;
+        selected-task-recommendation: root.selected-task-recommendation;
         selected-task-logs: root.selected-task-logs;
         close => {
             root.tasks-visible = false;

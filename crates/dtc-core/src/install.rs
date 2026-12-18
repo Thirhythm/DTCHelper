@@ -1,19 +1,23 @@
 //! 安装编排：版本解析、下载、便携/安装器/管理器三种安装方式。
 
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::addons;
 use crate::detection::{ToolDetector, expand_file_pattern};
 use crate::extensions;
-use crate::mirror_stats;
+use crate::mirror_stats::{self, MirrorStat};
 use crate::models::{
-    ChecksumConfig, ConfigFileSpec, InstallMode, InstallScope, MirrorOption, PackageSource,
-    ToolDefinition, render_template, version_variables,
+    ChecksumConfig, ConfigFileSpec, InstallActionConfig, InstallMode, InstallScope, MirrorOption,
+    PackageSource, ToolDefinition, render_template, version_variables,
 };
 use crate::shortcut;
 use crate::tasks::{ErrorKind, TaskContext, TaskError};
+use crate::uninstall::{UninstallRequest, cleanup_partial_install};
 use crate::version::VersionResolver;
+use crate::version_cache::{VersionCache, resolve_cached};
 use crate::win::archive;
 use crate::win::download::{DownloadClient, RetryHandler};
 use crate::win::elevation;
@@ -99,11 +103,13 @@ impl InstallService {
         let package_install =
             action.mode == InstallMode::Manager && action.manager.as_deref() == Some("npm");
 
+        let stats = mirror_stats::load();
         let candidates = mirror_candidates(
             tool,
             &request.mirror_id,
             request.mirror_url.as_deref(),
             &request.mirror_order,
+            &stats,
         );
         let mut prepared: Option<PreparedArtifact> = None;
         let mut last_error: Option<TaskError> = None;
@@ -256,12 +262,26 @@ async fn configure_package_source(
 ) -> Result<(), TaskError> {
     context.log(format!("配置 {} 软件源：{}", tool.name, source.name));
     let variables = install_variables(tool, mirror_base_url, version, "", None);
-    for (key, template) in &source.env {
-        let value = render_template(template, &variables).map_err(TaskError::failed)?;
-        env::set_variable(key, &value, InstallScope::User).await?;
-        context.log(format!("{key}={value}"));
+    let keys = source
+        .env
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>();
+    let snapshot = EnvSnapshot::capture(InstallScope::User, &keys);
+    let outcome = async {
+        for (key, template) in &source.env {
+            let value = render_template(template, &variables).map_err(TaskError::failed)?;
+            env::set_variable(key, &value, InstallScope::User).await?;
+            context.log(format!("{key}={value}"));
+        }
+        Ok::<(), TaskError>(())
     }
-    Ok(())
+    .await;
+    if outcome.is_err() {
+        context.warning("软件源配置失败，正在恢复原环境变量");
+        restore_env_snapshot(&snapshot, context).await;
+    }
+    outcome
 }
 
 /// 为桌面程序创建开始菜单快捷方式，并按需创建桌面快捷方式。
@@ -348,12 +368,14 @@ fn mirror_for(tool: &ToolDefinition, mirror_id: &str) -> MirrorOption {
         .unwrap_or_else(|| tool.default_mirror())
 }
 
-/// 下载源候选：首选用户指定的镜像，失败后按用户回退顺序（缺省按 YAML 顺序）回退。
+/// 下载源候选：首选用户指定的镜像，失败后按失败率（同分按用户回退顺序 /
+/// YAML 顺序）自动排列其余镜像。
 fn mirror_candidates(
     tool: &ToolDefinition,
     mirror_id: &str,
     mirror_url: Option<&str>,
     mirror_order: &[String],
+    stats: &BTreeMap<String, MirrorStat>,
 ) -> Vec<MirrorOption> {
     let custom_url = mirror_url.map(str::trim).filter(|value| !value.is_empty());
     let selected = match custom_url {
@@ -368,15 +390,21 @@ fn mirror_candidates(
     };
 
     let mut candidates = vec![selected];
-    candidates.extend(ordered_mirrors(&tool.mirrors, mirror_order, &candidates));
+    candidates.extend(ordered_mirrors(
+        &tool.mirrors,
+        mirror_order,
+        &candidates,
+        stats,
+    ));
     candidates
 }
 
-/// 按用户配置的顺序排列剩余镜像；未配置的镜像保持 YAML 顺序排在最后。
+/// 按平滑失败率排列剩余镜像；同分时按用户配置顺序，未配置则保持 YAML 顺序。
 fn ordered_mirrors(
     mirrors: &[MirrorOption],
     order: &[String],
     selected: &[MirrorOption],
+    stats: &BTreeMap<String, MirrorStat>,
 ) -> Vec<MirrorOption> {
     let mut rest: Vec<MirrorOption> = Vec::new();
     for mirror in mirrors {
@@ -394,13 +422,20 @@ fn ordered_mirrors(
             .position(|item| item.trim().eq_ignore_ascii_case(id))
             .unwrap_or(usize::MAX)
     };
-    rest.sort_by_key(|mirror| position(&mirror.id));
+    rest.sort_by(|left, right| {
+        let left_score = mirror_stats::score_for(stats, &left.base_url);
+        let right_score = mirror_stats::score_for(stats, &right.base_url);
+        left_score
+            .total_cmp(&right_score)
+            .then_with(|| position(&left.id).cmp(&position(&right.id)))
+    });
     rest
 }
 
 /// 记录镜像尝试结果，并在失败时把累计失败率写进任务日志。
 fn record_mirror_outcome(mirror: &MirrorOption, success: bool, context: &TaskContext) {
-    let Some(stat) = mirror_stats::record(&mirror.id, success) else {
+    let Some(stat) = mirror_stats::record(&mirror.id, &mirror.name, &mirror.base_url, success)
+    else {
         return;
     };
     if !success {
@@ -437,11 +472,15 @@ async fn prepare_artifact(
             requested.to_string()
         }
         None => {
-            let resolver = VersionResolver::new(downloads);
-            let resolved = resolver
-                .resolve(tool, &mirror.id, &mirror.base_url)
-                .await
-                .map_err(TaskError::failed)?;
+            let resolved = resolve_cached(
+                downloads,
+                &VersionCache::default_cache(),
+                tool,
+                &mirror.id,
+                &mirror.base_url,
+            )
+            .await
+            .map_err(TaskError::failed)?;
             if download_url.is_none() {
                 download_url = resolved.download_url.clone();
             }
@@ -1056,6 +1095,447 @@ async fn rollback_portable(state: &PortableRollback, context: &TaskContext) {
     }
 }
 
+/// 安装前环境变量快照；非便携模式失败时用于恢复 PATH 与环境变量。
+#[derive(Debug, Clone)]
+struct EnvSnapshot {
+    scope: InstallScope,
+    path: String,
+    variables: Vec<(String, Option<String>)>,
+}
+
+impl EnvSnapshot {
+    fn capture(scope: InstallScope, keys: &[String]) -> Self {
+        let mut unique: Vec<String> = Vec::new();
+        for key in keys {
+            if key.eq_ignore_ascii_case("Path") {
+                continue;
+            }
+            if !unique.iter().any(|item| item.eq_ignore_ascii_case(key)) {
+                unique.push(key.clone());
+            }
+        }
+        let variables = unique
+            .into_iter()
+            .map(|key| {
+                let value = env::get_variable(&key, scope);
+                (key, value)
+            })
+            .collect();
+        Self {
+            scope,
+            path: env::get_path(scope),
+            variables,
+        }
+    }
+}
+
+async fn restore_env_snapshot(snapshot: &EnvSnapshot, context: &TaskContext) {
+    let label = snapshot.scope.label();
+    if env::get_path(snapshot.scope) != snapshot.path {
+        match env::set_path(&snapshot.path, snapshot.scope).await {
+            Ok(()) => context.log(format!("已恢复{label} PATH")),
+            Err(error) => context.warning(format!("回滚{label} PATH 失败：{error}")),
+        }
+    }
+    for (key, previous) in &snapshot.variables {
+        if env::get_variable(key, snapshot.scope) == *previous {
+            continue;
+        }
+        match previous {
+            Some(value) => {
+                if let Err(error) = env::set_variable(key, value, snapshot.scope).await {
+                    context.warning(format!("回滚{label}环境变量 {key} 失败：{error}"));
+                }
+            }
+            None => {
+                if let Err(error) = env::remove_variable(key, snapshot.scope).await {
+                    context.warning(format!("回滚{label}环境变量 {key} 失败：{error}"));
+                }
+            }
+        }
+    }
+}
+
+/// 记录若干目录在安装前是否存在，回滚时只清理本次新建的目录。
+#[derive(Debug, Clone)]
+struct DirectorySnapshot {
+    entries: Vec<(PathBuf, bool)>,
+}
+
+impl DirectorySnapshot {
+    fn capture(paths: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut entries: Vec<(PathBuf, bool)> = Vec::new();
+        for path in paths {
+            let key = path.display().to_string();
+            if entries
+                .iter()
+                .any(|(existing, _)| path_utils::equals(&existing.display().to_string(), &key))
+            {
+                continue;
+            }
+            let existed = path.exists();
+            entries.push((path, existed));
+        }
+        Self { entries }
+    }
+
+    fn created_paths_deepest_first(&self) -> Vec<PathBuf> {
+        let mut paths = self
+            .entries
+            .iter()
+            .filter(|(_, existed)| !existed)
+            .map(|(path, _)| path.clone())
+            .collect::<Vec<_>>();
+        paths.sort_by_key(|path| Reverse(path.components().count()));
+        paths
+    }
+
+    fn cleanup_created(&self, context: &TaskContext) {
+        for path in self.created_paths_deepest_first() {
+            if !path.exists() {
+                continue;
+            }
+            match std::fs::remove_dir_all(&path) {
+                Ok(()) => context.log(format!("已清理本次安装创建的目录 {}", path.display())),
+                Err(error) => {
+                    context.warning(format!("回滚时无法删除目录 {}：{error}", path.display()))
+                }
+            }
+        }
+    }
+}
+
+/// 安装器模式的回滚状态。
+struct InstallerRollback {
+    env: EnvSnapshot,
+    previous_location: Option<String>,
+}
+
+impl InstallerRollback {
+    fn capture(tool: &ToolDefinition, scope: InstallScope, action: &InstallActionConfig) -> Self {
+        let keys = action
+            .env
+            .iter()
+            .map(|(key, _)| key.clone())
+            .collect::<Vec<_>>();
+        Self {
+            env: EnvSnapshot::capture(scope, &keys),
+            previous_location: ToolDetector::installed_location(tool),
+        }
+    }
+
+    fn previously_installed(&self) -> bool {
+        self.previous_location.is_some()
+    }
+}
+
+/// 管理器模式的回滚状态。
+struct ManagerRollback {
+    env: EnvSnapshot,
+    previous_location: Option<String>,
+    dirs: DirectorySnapshot,
+}
+
+impl ManagerRollback {
+    fn capture(
+        tool: &ToolDefinition,
+        scope: InstallScope,
+        keys: &[String],
+        dirs: impl IntoIterator<Item = PathBuf>,
+    ) -> Self {
+        Self {
+            env: EnvSnapshot::capture(scope, keys),
+            previous_location: ToolDetector::installed_location(tool),
+            dirs: DirectorySnapshot::capture(dirs),
+        }
+    }
+
+    fn previously_installed(&self) -> bool {
+        self.previous_location.is_some()
+    }
+}
+
+/// 安装步骤失败；`changed` 为 false 表示在产生副作用前中止（如取消 UAC），无需回滚。
+struct StepFailure {
+    error: TaskError,
+    changed: bool,
+}
+
+impl StepFailure {
+    fn changed(error: TaskError) -> Self {
+        Self {
+            error,
+            changed: true,
+        }
+    }
+
+    fn unchanged(error: TaskError) -> Self {
+        Self {
+            error,
+            changed: false,
+        }
+    }
+}
+
+impl From<TaskError> for StepFailure {
+    fn from(error: TaskError) -> Self {
+        Self::changed(error)
+    }
+}
+
+/// rustup 管理器安装涉及的目录。
+#[derive(Debug, Clone)]
+struct RustupPaths {
+    base_dir: Option<PathBuf>,
+    rustup_home: PathBuf,
+    cargo_home: PathBuf,
+    bin_dir: PathBuf,
+}
+
+impl RustupPaths {
+    fn tracked_dirs(&self) -> Vec<PathBuf> {
+        let mut dirs = Vec::new();
+        if let Some(base) = &self.base_dir {
+            dirs.push(base.clone());
+        }
+        dirs.extend([
+            self.rustup_home.clone(),
+            self.cargo_home.clone(),
+            self.bin_dir.clone(),
+        ]);
+        dirs
+    }
+}
+
+fn rollback_env_keys(action: &InstallActionConfig, extra: &[&str]) -> Vec<String> {
+    let mut keys = action
+        .env
+        .iter()
+        .map(|(key, _)| key.clone())
+        .collect::<Vec<_>>();
+    keys.extend(extra.iter().map(|key| (*key).to_string()));
+    keys
+}
+
+fn user_rustup_paths(
+    action: &InstallActionConfig,
+    variables: &[(String, String)],
+) -> Result<RustupPaths, TaskError> {
+    let root = PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default());
+    let rustup_home = root.join(".rustup");
+    let cargo_home = root.join(".cargo");
+    let bin_dir = match action.path.as_deref().filter(|item| !item.is_empty()) {
+        Some(template) => {
+            let rendered = render_template(template, variables).map_err(TaskError::failed)?;
+            PathBuf::from(path_utils::expand_environment(&rendered))
+        }
+        None => cargo_home.join("bin"),
+    };
+    Ok(RustupPaths {
+        base_dir: None,
+        rustup_home,
+        cargo_home,
+        bin_dir,
+    })
+}
+
+fn system_rustup_paths(
+    action: &InstallActionConfig,
+    variables: &[(String, String)],
+) -> Result<RustupPaths, TaskError> {
+    let base_dir = path_utils::expand_environment(
+        &render_template(
+            action
+                .base_dir
+                .as_deref()
+                .unwrap_or(r"%ProgramData%\DTCHelper\rust"),
+            variables,
+        )
+        .map_err(TaskError::failed)?,
+    );
+    let base = PathBuf::from(base_dir);
+    let rustup_home = base.join("rustup");
+    let cargo_home = base.join("cargo");
+    let bin_dir = cargo_home.join("bin");
+    Ok(RustupPaths {
+        base_dir: Some(base),
+        rustup_home,
+        cargo_home,
+        bin_dir,
+    })
+}
+
+fn log_rollback_start(error: &TaskError, previous_location: Option<&str>, context: &TaskContext) {
+    if error.canceled {
+        context.warning("安装已取消，正在恢复安装前状态");
+    } else {
+        context.warning(format!("安装失败，正在回滚到安装前状态：{error}"));
+    }
+    if let Some(location) = previous_location {
+        context.warning(format!(
+            "安装前已检测到该工具（{location}），保留现有安装不执行卸载清理"
+        ));
+    }
+}
+
+async fn rollback_installer(
+    request: &InstallRequest<'_>,
+    state: &InstallerRollback,
+    error: &TaskError,
+    context: &TaskContext,
+) {
+    log_rollback_start(error, state.previous_location.as_deref(), context);
+    if !state.previously_installed() {
+        context.log(format!("尝试清理 {} 的残留安装", request.tool.name));
+        if let Err(cleanup) = cleanup_partial_install(
+            UninstallRequest {
+                tool: request.tool,
+                scope: request.scope,
+                version: request.version.clone(),
+            },
+            context,
+        )
+        .await
+        {
+            context.warning(format!("清理安装残留失败：{cleanup}"));
+        }
+    }
+    restore_env_snapshot(&state.env, context).await;
+}
+
+async fn rollback_npm(
+    request: &InstallRequest<'_>,
+    state: &ManagerRollback,
+    error: &TaskError,
+    context: &TaskContext,
+) {
+    log_rollback_start(error, state.previous_location.as_deref(), context);
+    if !state.previously_installed() {
+        context.log("尝试清理 npm 全局安装残留");
+        if let Err(cleanup) = cleanup_partial_install(
+            UninstallRequest {
+                tool: request.tool,
+                scope: request.scope,
+                version: request.version.clone(),
+            },
+            context,
+        )
+        .await
+        {
+            context.warning(format!("清理 npm 安装残留失败：{cleanup}"));
+        }
+        state.dirs.cleanup_created(context);
+    }
+    restore_env_snapshot(&state.env, context).await;
+}
+
+async fn rollback_rustup_user(
+    state: &ManagerRollback,
+    paths: &RustupPaths,
+    error: &TaskError,
+    context: &TaskContext,
+) {
+    log_rollback_start(error, state.previous_location.as_deref(), context);
+    if !state.previously_installed() {
+        let rustup_exe = paths.bin_dir.join("rustup.exe");
+        if rustup_exe.is_file() {
+            context.log(format!(
+                "清理未完成的 Rust 安装：{} self uninstall",
+                rustup_exe.display()
+            ));
+            let mut request = ProcessRequest::new(rustup_exe.display().to_string())
+                .args(["self", "uninstall", "-y"])
+                .timeout(Duration::from_secs(300));
+            request.extra_env = vec![
+                (
+                    "RUSTUP_HOME".to_string(),
+                    paths.rustup_home.display().to_string(),
+                ),
+                (
+                    "CARGO_HOME".to_string(),
+                    paths.cargo_home.display().to_string(),
+                ),
+            ];
+            let output = process::run(request).await;
+            if !output.ok() {
+                let detail = output.combined();
+                let suffix = if detail.is_empty() {
+                    String::new()
+                } else {
+                    format!("：{detail}")
+                };
+                context.warning(format!(
+                    "rustup 清理失败，退出码 {}{suffix}",
+                    output.exit_code
+                ));
+            }
+        }
+        state.dirs.cleanup_created(context);
+    }
+    restore_env_snapshot(&state.env, context).await;
+}
+
+fn rustup_system_rollback_script(state: &ManagerRollback, paths: &RustupPaths) -> String {
+    let mut lines = vec!["$ErrorActionPreference = 'Continue'".to_string()];
+    if !state.previously_installed() {
+        let rustup_exe = paths.bin_dir.join("rustup.exe");
+        lines.push(format!(
+            "$env:RUSTUP_HOME = {}",
+            process::ps_quote(&paths.rustup_home.display().to_string())
+        ));
+        lines.push(format!(
+            "$env:CARGO_HOME = {}",
+            process::ps_quote(&paths.cargo_home.display().to_string())
+        ));
+        let exe = process::ps_quote(&rustup_exe.display().to_string());
+        lines.push(format!(
+            "if (Test-Path -LiteralPath {exe}) {{ try {{ & {exe} self uninstall -y | Out-Null }} catch {{ }} }}"
+        ));
+        for path in state.dirs.created_paths_deepest_first() {
+            let quoted = process::ps_quote(&path.display().to_string());
+            lines.push(format!(
+                "if (Test-Path -LiteralPath {quoted}) {{ Remove-Item -LiteralPath {quoted} -Recurse -Force -ErrorAction SilentlyContinue }}"
+            ));
+        }
+    }
+    lines.push(format!(
+        "[Environment]::SetEnvironmentVariable('Path', {}, 'Machine')",
+        process::ps_quote(&state.env.path)
+    ));
+    for (key, previous) in &state.env.variables {
+        let value = match previous {
+            Some(value) => process::ps_quote(value),
+            None => "$null".to_string(),
+        };
+        lines.push(format!(
+            "[Environment]::SetEnvironmentVariable({}, {}, 'Machine')",
+            process::ps_quote(key),
+            value
+        ));
+    }
+    lines.join("\n")
+}
+
+async fn rollback_rustup_system(
+    state: &ManagerRollback,
+    paths: &RustupPaths,
+    error: &TaskError,
+    context: &TaskContext,
+) {
+    log_rollback_start(error, state.previous_location.as_deref(), context);
+    let script = rustup_system_rollback_script(state, paths);
+    context.log("正在请求管理员权限恢复系统环境变量并清理残留");
+    match elevation::run_powershell(&script, Duration::from_secs(600)).await {
+        Ok(0) => context.log("已恢复安装前的系统环境并清理残留"),
+        Ok(code) => context.warning(format!(
+            "回滚系统级更改失败，退出码 {code}，请手动检查 PATH、RUSTUP_HOME、CARGO_HOME"
+        )),
+        Err(error) => context.warning(format!(
+            "回滚系统级更改失败：{error}，请手动检查 PATH、RUSTUP_HOME、CARGO_HOME"
+        )),
+    }
+}
+
 async fn run_installer(
     request: &InstallRequest<'_>,
     mirror: &MirrorOption,
@@ -1101,6 +1581,29 @@ async fn run_installer(
         extra_env.push((key.clone(), value));
     }
 
+    let rollback = InstallerRollback::capture(tool, scope, action);
+    let outcome = run_installer_steps(scope, &executable, &args, &extra_env, context).await;
+    match outcome {
+        Ok(()) => {
+            verify_after_installer(tool, context).await;
+            Ok(())
+        }
+        Err(failure) => {
+            if failure.changed {
+                rollback_installer(request, &rollback, &failure.error, context).await;
+            }
+            Err(failure.error)
+        }
+    }
+}
+
+async fn run_installer_steps(
+    scope: InstallScope,
+    executable: &str,
+    args: &[String],
+    extra_env: &[(String, String)],
+    context: &TaskContext,
+) -> Result<(), StepFailure> {
     context.progress(
         Some(0.85),
         Some(if scope == InstallScope::System {
@@ -1111,30 +1614,37 @@ async fn run_installer(
     );
 
     if scope == InstallScope::User {
-        let mut request = ProcessRequest::new(executable)
-            .args(args)
+        let mut request = ProcessRequest::new(executable.to_string())
+            .args(args.to_vec())
             .timeout(Duration::from_secs(1800));
-        request.extra_env = extra_env;
+        request.extra_env = extra_env.to_vec();
         let output = process::run(request).await;
-        handle_installer_exit(&output, context)?;
-        context.success("安装程序执行完成");
+        let spawned = !(output.exit_code == -1 && output.stderr.contains("启动进程失败"));
+        match handle_installer_exit(&output, context) {
+            Ok(()) => context.success("安装程序执行完成"),
+            Err(error) => {
+                return Err(if spawned {
+                    StepFailure::changed(error)
+                } else {
+                    StepFailure::unchanged(error)
+                });
+            }
+        }
     } else {
         context.log("将请求管理员权限，请在弹出的 UAC 窗口确认");
-        let code = elevation::run(&executable, &join_args(&args), Duration::from_secs(1800))
+        let code = elevation::run(executable, &join_args(args), Duration::from_secs(1800))
             .await
-            .map_err(TaskError::from)?;
+            .map_err(|error| StepFailure::unchanged(TaskError::from(error)))?;
         if code == 3010 || code == 1641 {
             context.warning("安装完成，需要重启系统生效");
         } else if code != 0 {
-            return Err(TaskError::failed(format!(
+            return Err(StepFailure::changed(TaskError::failed(format!(
                 "{} 安装失败，安装程序退出码 {code}",
                 InstallScope::System.label()
-            )));
+            ))));
         }
         context.success(format!("{} 安装程序执行完成", InstallScope::System.label()));
     }
-
-    verify_after_installer(tool, context).await;
     Ok(())
 }
 
@@ -1218,107 +1728,159 @@ async fn install_with_manager(
 
     let rustup_installer = installer.ok_or_else(|| TaskError::failed("缺少 rustup 安装程序"))?;
 
-    if request.scope == InstallScope::User {
-        context.progress(Some(0.85), Some(&format!("下载 {} 工具链", tool.name)));
-        let mut process_request = ProcessRequest::new(rustup_installer.display().to_string())
-            .args(args)
-            .timeout(Duration::from_secs(2400));
-        process_request.extra_env = extra_env.clone();
-        let output = process::run(process_request).await;
-        if !output.ok() {
-            let detail = output.combined();
-            let suffix = if detail.is_empty() {
-                String::new()
-            } else {
-                format!("：{detail}")
-            };
-            return Err(TaskError::failed(format!(
-                "{manager} 安装失败，退出码 {}{suffix}",
-                output.exit_code
-            )));
-        }
-
-        if let Some(path_template) = action.path.as_deref().filter(|item| !item.is_empty()) {
-            let bin_dir = path_utils::expand_environment(
-                &render_template(path_template, &variables).map_err(TaskError::failed)?,
-            );
-            context.log(format!("配置用户 PATH：{bin_dir}"));
-            env::add_to_path(std::slice::from_ref(&bin_dir), InstallScope::User).await?;
-            let executable = PathBuf::from(&bin_dir).join(&tool.executable);
-            verify(tool, &executable, Path::new(&bin_dir), context, &extra_env).await;
-        }
+    let paths = if request.scope == InstallScope::User {
+        user_rustup_paths(action, &variables)?
     } else {
-        let base_dir = path_utils::expand_environment(
-            &render_template(
-                action
-                    .base_dir
-                    .as_deref()
-                    .unwrap_or(r"%ProgramData%\DTCHelper\rust"),
-                &variables,
-            )
-            .map_err(TaskError::failed)?,
-        );
-        let base = PathBuf::from(&base_dir);
-        let rustup_home = base.join("rustup");
-        let cargo_home = base.join("cargo");
-        let bin_dir = cargo_home.join("bin");
+        system_rustup_paths(action, &variables)?
+    };
+    let keys = rollback_env_keys(action, &["RUSTUP_HOME", "CARGO_HOME"]);
+    let rollback = ManagerRollback::capture(tool, request.scope, &keys, paths.tracked_dirs());
 
-        let argument_list = args
-            .iter()
-            .map(|argument| process::ps_quote(argument))
-            .collect::<Vec<_>>()
-            .join(",");
-        let server = find_env(&extra_env, "RUSTUP_DIST_SERVER").unwrap_or_default();
-        let update_root = find_env(&extra_env, "RUSTUP_UPDATE_ROOT").unwrap_or_default();
-        let script = format!(
-            "$ErrorActionPreference = 'Stop'\n\
-             $env:RUSTUP_HOME = {rustup_home}\n\
-             $env:CARGO_HOME = {cargo_home}\n\
-             $env:RUSTUP_DIST_SERVER = {server}\n\
-             $env:RUSTUP_UPDATE_ROOT = {update_root}\n\
-             New-Item -ItemType Directory -Force -Path $env:RUSTUP_HOME, $env:CARGO_HOME | Out-Null\n\
-             $p = Start-Process -FilePath {installer} -ArgumentList @({arguments}) -Wait -PassThru -NoNewWindow\n\
-             if ($p.ExitCode -ne 0) {{ exit $p.ExitCode }}\n\
-             [Environment]::SetEnvironmentVariable('RUSTUP_HOME', $env:RUSTUP_HOME, 'Machine')\n\
-             [Environment]::SetEnvironmentVariable('CARGO_HOME', $env:CARGO_HOME, 'Machine')\n\
-             $binDir = {bin_dir}\n\
-             $entries = @([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' | Where-Object {{ $_ -and $_.Trim() -ne '' -and $_.Trim().ToLower() -ne $binDir.ToLower() }})\n\
-             $newPath = (@($binDir) + $entries) -join ';'\n\
-             [Environment]::SetEnvironmentVariable('Path', $newPath, 'Machine')\n",
-            rustup_home = process::ps_quote(&rustup_home.display().to_string()),
-            cargo_home = process::ps_quote(&cargo_home.display().to_string()),
-            server = process::ps_quote(&server),
-            update_root = process::ps_quote(&update_root),
-            installer = process::ps_quote(&rustup_installer.display().to_string()),
-            arguments = argument_list,
-            bin_dir = process::ps_quote(&bin_dir.display().to_string()),
-        );
-
-        context.progress(
-            Some(0.85),
-            Some(&format!("下载 {} 工具链（需要管理员权限）", tool.name)),
-        );
-        let code = elevation::run_powershell(&script, Duration::from_secs(2700))
-            .await
-            .map_err(TaskError::from)?;
-        if code != 0 {
-            return Err(TaskError::failed(format!(
-                "{} {} 安装失败，退出码 {code}",
-                InstallScope::System.label(),
-                tool.name
-            )));
+    let outcome = if request.scope == InstallScope::User {
+        install_rustup_user(
+            tool,
+            rustup_installer,
+            action,
+            &paths,
+            &args,
+            &extra_env,
+            context,
+        )
+        .await
+    } else {
+        install_rustup_system(tool, rustup_installer, &paths, &args, &extra_env, context).await
+    };
+    match outcome {
+        Ok(()) => {
+            context.success(format!("{} {version} 安装完成", tool.name));
+            Ok(())
         }
+        Err(failure) => {
+            if failure.changed {
+                if request.scope == InstallScope::User {
+                    rollback_rustup_user(&rollback, &paths, &failure.error, context).await;
+                } else {
+                    rollback_rustup_system(&rollback, &paths, &failure.error, context).await;
+                }
+            }
+            Err(failure.error)
+        }
+    }
+}
 
-        let mut verify_env = vec![
-            ("RUSTUP_HOME".to_string(), rustup_home.display().to_string()),
-            ("CARGO_HOME".to_string(), cargo_home.display().to_string()),
-        ];
-        verify_env.extend(extra_env.clone());
-        let executable = bin_dir.join(&tool.executable);
-        verify(tool, &executable, &bin_dir, context, &verify_env).await;
+async fn install_rustup_user(
+    tool: &ToolDefinition,
+    rustup_installer: &Path,
+    action: &InstallActionConfig,
+    paths: &RustupPaths,
+    args: &[String],
+    extra_env: &[(String, String)],
+    context: &TaskContext,
+) -> Result<(), StepFailure> {
+    context.progress(Some(0.85), Some(&format!("下载 {} 工具链", tool.name)));
+    let mut process_request = ProcessRequest::new(rustup_installer.display().to_string())
+        .args(args.to_vec())
+        .timeout(Duration::from_secs(2400));
+    process_request.extra_env = extra_env.to_vec();
+    let output = process::run(process_request).await;
+    if !output.ok() {
+        let spawned = !(output.exit_code == -1 && output.stderr.contains("启动进程失败"));
+        let detail = output.combined();
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!("：{detail}")
+        };
+        let error = TaskError::failed(format!(
+            "rustup 安装失败，退出码 {}{suffix}",
+            output.exit_code
+        ));
+        return Err(if spawned {
+            StepFailure::changed(error)
+        } else {
+            StepFailure::unchanged(error)
+        });
     }
 
-    context.success(format!("{} {version} 安装完成", tool.name));
+    if action.path.as_deref().is_some_and(|item| !item.is_empty()) {
+        let bin_dir = paths.bin_dir.display().to_string();
+        context.log(format!("配置用户 PATH：{bin_dir}"));
+        env::add_to_path(std::slice::from_ref(&bin_dir), InstallScope::User)
+            .await
+            .map_err(TaskError::from)?;
+        let executable = paths.bin_dir.join(&tool.executable);
+        verify(tool, &executable, &paths.bin_dir, context, extra_env).await;
+    }
+    Ok(())
+}
+
+async fn install_rustup_system(
+    tool: &ToolDefinition,
+    rustup_installer: &Path,
+    paths: &RustupPaths,
+    args: &[String],
+    extra_env: &[(String, String)],
+    context: &TaskContext,
+) -> Result<(), StepFailure> {
+    let argument_list = args
+        .iter()
+        .map(|argument| process::ps_quote(argument))
+        .collect::<Vec<_>>()
+        .join(",");
+    let server = find_env(extra_env, "RUSTUP_DIST_SERVER").unwrap_or_default();
+    let update_root = find_env(extra_env, "RUSTUP_UPDATE_ROOT").unwrap_or_default();
+    let script = format!(
+        "$ErrorActionPreference = 'Stop'\n\
+         $env:RUSTUP_HOME = {rustup_home}\n\
+         $env:CARGO_HOME = {cargo_home}\n\
+         $env:RUSTUP_DIST_SERVER = {server}\n\
+         $env:RUSTUP_UPDATE_ROOT = {update_root}\n\
+         New-Item -ItemType Directory -Force -Path $env:RUSTUP_HOME, $env:CARGO_HOME | Out-Null\n\
+         $p = Start-Process -FilePath {installer} -ArgumentList @({arguments}) -Wait -PassThru -NoNewWindow\n\
+         if ($p.ExitCode -ne 0) {{ exit $p.ExitCode }}\n\
+         [Environment]::SetEnvironmentVariable('RUSTUP_HOME', $env:RUSTUP_HOME, 'Machine')\n\
+         [Environment]::SetEnvironmentVariable('CARGO_HOME', $env:CARGO_HOME, 'Machine')\n\
+         $binDir = {bin_dir}\n\
+         $entries = @([Environment]::GetEnvironmentVariable('Path', 'Machine') -split ';' | Where-Object {{ $_ -and $_.Trim() -ne '' -and $_.Trim().ToLower() -ne $binDir.ToLower() }})\n\
+         $newPath = (@($binDir) + $entries) -join ';'\n\
+         [Environment]::SetEnvironmentVariable('Path', $newPath, 'Machine')\n",
+        rustup_home = process::ps_quote(&paths.rustup_home.display().to_string()),
+        cargo_home = process::ps_quote(&paths.cargo_home.display().to_string()),
+        server = process::ps_quote(&server),
+        update_root = process::ps_quote(&update_root),
+        installer = process::ps_quote(&rustup_installer.display().to_string()),
+        arguments = argument_list,
+        bin_dir = process::ps_quote(&paths.bin_dir.display().to_string()),
+    );
+
+    context.progress(
+        Some(0.85),
+        Some(&format!("下载 {} 工具链（需要管理员权限）", tool.name)),
+    );
+    let code = elevation::run_powershell(&script, Duration::from_secs(2700))
+        .await
+        .map_err(|error| StepFailure::unchanged(TaskError::from(error)))?;
+    if code != 0 {
+        return Err(StepFailure::changed(TaskError::failed(format!(
+            "{} {} 安装失败，退出码 {code}",
+            InstallScope::System.label(),
+            tool.name
+        ))));
+    }
+
+    let mut verify_env = vec![
+        (
+            "RUSTUP_HOME".to_string(),
+            paths.rustup_home.display().to_string(),
+        ),
+        (
+            "CARGO_HOME".to_string(),
+            paths.cargo_home.display().to_string(),
+        ),
+    ];
+    verify_env.extend(extra_env.to_vec());
+    let executable = paths.bin_dir.join(&tool.executable);
+    verify(tool, &executable, &paths.bin_dir, context, &verify_env).await;
     Ok(())
 }
 
@@ -1347,37 +1909,82 @@ async fn install_with_npm(
     let action = tool
         .install_for(request.scope)
         .ok_or_else(|| TaskError::failed("缺少安装动作配置"))?;
+    let variables = install_variables(tool, &mirror.base_url, version, "", None);
+    let bin_dir = match action.path.as_deref().filter(|item| !item.is_empty()) {
+        Some(template) => {
+            let rendered = render_template(template, &variables).map_err(TaskError::failed)?;
+            Some(PathBuf::from(path_utils::expand_environment(&rendered)))
+        }
+        None => None,
+    };
+    let keys = rollback_env_keys(action, &[]);
+    let rollback = ManagerRollback::capture(tool, request.scope, &keys, bin_dir.iter().cloned());
 
+    let outcome = install_with_npm_steps(
+        tool,
+        &npm,
+        version,
+        raw_args,
+        args,
+        extra_env,
+        bin_dir.as_deref(),
+        context,
+    )
+    .await;
+    match outcome {
+        Ok(()) => Ok(()),
+        Err(failure) => {
+            if failure.changed {
+                rollback_npm(request, &rollback, &failure.error, context).await;
+            }
+            Err(failure.error)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn install_with_npm_steps(
+    tool: &ToolDefinition,
+    npm: &str,
+    version: &str,
+    raw_args: &[String],
+    args: &[String],
+    extra_env: &[(String, String)],
+    bin_dir: Option<&Path>,
+    context: &TaskContext,
+) -> Result<(), StepFailure> {
     context.progress(Some(0.85), Some(&format!("npm 全局安装 {}", tool.name)));
     context.log(format!("执行：{npm} {}", raw_args.join(" ")));
-    let mut process_request = ProcessRequest::new(npm.clone())
-        .args(args)
+    let mut process_request = ProcessRequest::new(npm.to_string())
+        .args(args.to_vec())
         .timeout(Duration::from_secs(1200));
     process_request.extra_env = extra_env.to_vec();
     process_request.run_in_shell = true;
     let output = process::run(process_request).await;
     if !output.ok() {
+        let spawned = !(output.exit_code == -1 && output.stderr.contains("启动进程失败"));
         let detail = output.combined();
         let suffix = if detail.is_empty() {
             String::new()
         } else {
             format!("：{detail}")
         };
-        return Err(TaskError::failed(format!(
-            "npm 安装失败，退出码 {}{suffix}",
-            output.exit_code
-        )));
+        let error = TaskError::failed(format!("npm 安装失败，退出码 {}{suffix}", output.exit_code));
+        return Err(if spawned {
+            StepFailure::changed(error)
+        } else {
+            StepFailure::unchanged(error)
+        });
     }
 
-    if let Some(path_template) = action.path.as_deref().filter(|item| !item.is_empty()) {
-        let variables = install_variables(tool, &mirror.base_url, version, "", None);
-        let bin_dir = path_utils::expand_environment(
-            &render_template(path_template, &variables).map_err(TaskError::failed)?,
-        );
-        context.log(format!("配置用户 PATH：{bin_dir}"));
-        env::add_to_path(std::slice::from_ref(&bin_dir), InstallScope::User).await?;
-        let executable = PathBuf::from(&bin_dir).join(&tool.executable);
-        verify(tool, &executable, Path::new(&bin_dir), context, extra_env).await;
+    if let Some(bin_dir) = bin_dir {
+        let bin_text = bin_dir.display().to_string();
+        context.log(format!("配置用户 PATH：{bin_text}"));
+        env::add_to_path(std::slice::from_ref(&bin_text), InstallScope::User)
+            .await
+            .map_err(TaskError::from)?;
+        let executable = bin_dir.join(&tool.executable);
+        verify(tool, &executable, bin_dir, context, extra_env).await;
     }
     context.success(format!("{} {version} 安装完成", tool.name));
     Ok(())
@@ -1741,6 +2348,7 @@ mod tests {
             &mirrors,
             &["npmmirror".to_string(), "tuna".to_string()],
             &selected,
+            &BTreeMap::new(),
         );
         assert_eq!(
             ordered
@@ -1751,7 +2359,7 @@ mod tests {
         );
 
         // 未配置顺序时保持 YAML 顺序；已选镜像不会重复出现。
-        let ordered = ordered_mirrors(&mirrors, &[], &selected);
+        let ordered = ordered_mirrors(&mirrors, &[], &selected, &BTreeMap::new());
         assert_eq!(
             ordered
                 .iter()
@@ -1759,5 +2367,254 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["tuna", "npmmirror"]
         );
+    }
+
+    #[test]
+    fn reorders_fallback_mirrors_by_failure_rate() {
+        let mirrors = vec![
+            demo_mirror("official"),
+            demo_mirror("tuna"),
+            demo_mirror("npmmirror"),
+        ];
+        let selected = vec![demo_mirror("official")];
+        let mut stats = BTreeMap::new();
+        let npmmirror = demo_mirror("npmmirror");
+        let tuna = demo_mirror("tuna");
+        stats.insert(
+            mirror_stats::stat_key("npmmirror", &npmmirror.base_url),
+            MirrorStat {
+                id: npmmirror.id.clone(),
+                name: npmmirror.name.clone(),
+                base_url: npmmirror.base_url.clone(),
+                successes: 0,
+                failures: 3,
+            },
+        );
+        stats.insert(
+            mirror_stats::stat_key("tuna", &tuna.base_url),
+            MirrorStat {
+                id: tuna.id.clone(),
+                name: tuna.name.clone(),
+                base_url: tuna.base_url.clone(),
+                successes: 3,
+                failures: 0,
+            },
+        );
+
+        // 用户配置顺序为 npmmirror 优先，但失败率自动把更稳定的 tuna 提前。
+        let ordered = ordered_mirrors(
+            &mirrors,
+            &["npmmirror".to_string(), "tuna".to_string()],
+            &selected,
+            &stats,
+        );
+        assert_eq!(
+            ordered
+                .iter()
+                .map(|mirror| mirror.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["tuna", "npmmirror"]
+        );
+
+        // 未被选中的官方源仍保持首位为当前选择，且重复项被过滤。
+        let candidates = mirror_candidates(
+            &ToolDefinition {
+                id: "demo".to_string(),
+                name: "Demo".to_string(),
+                description: String::new(),
+                category: crate::models::Category::Runtime,
+                icon_asset: String::new(),
+                executable: String::new(),
+                version_args: Vec::new(),
+                version_regex: None,
+                detect_version: false,
+                known_paths: Vec::new(),
+                managed_bin_relative: String::new(),
+                homepage: String::new(),
+                mirrors: mirrors.clone(),
+                default_mirror_id: None,
+                version: Default::default(),
+                artifacts: Vec::new(),
+                install: Vec::new(),
+                uninstall: None,
+                package_sources: Vec::new(),
+                extensions: Vec::new(),
+                addons: Vec::new(),
+                extension_args: Vec::new(),
+                locale_file: None,
+                install_warnings: Vec::new(),
+                shortcut: None,
+                supports_version_input: false,
+                variables: Vec::new(),
+                requires: Vec::new(),
+                order: 0,
+                source_path: None,
+            },
+            "official",
+            None,
+            &[],
+            &stats,
+        );
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|mirror| mirror.id.as_str())
+                .collect::<Vec<_>>(),
+            vec!["official", "tuna", "npmmirror"]
+        );
+    }
+
+    #[test]
+    fn env_snapshot_deduplicates_keys_and_skips_path() {
+        let snapshot = EnvSnapshot::capture(
+            InstallScope::User,
+            &[
+                "DTC_HELPER_TEST_KEY".to_string(),
+                "dtc_helper_test_key".to_string(),
+                "Path".to_string(),
+            ],
+        );
+        assert_eq!(snapshot.variables.len(), 1);
+        assert_eq!(snapshot.variables[0].0, "DTC_HELPER_TEST_KEY");
+        assert_eq!(snapshot.path, env::get_path(InstallScope::User));
+    }
+
+    #[tokio::test]
+    async fn directory_snapshot_removes_only_new_directories() {
+        let base = test_dir("dir-snapshot");
+        let existing = base.join("existing");
+        let created_root = base.join("created");
+        let created_child = created_root.join("child");
+        fs::create_dir_all(&existing).expect("创建已有目录失败");
+        fs::write(existing.join("keep.txt"), "keep").expect("写入标记失败");
+
+        let snapshot = DirectorySnapshot::capture([
+            existing.clone(),
+            created_root.clone(),
+            created_child.clone(),
+        ]);
+        assert_eq!(
+            snapshot.created_paths_deepest_first(),
+            vec![created_child.clone(), created_root.clone()]
+        );
+
+        fs::create_dir_all(&created_child).expect("创建新目录失败");
+        fs::write(created_child.join("partial.txt"), "partial").expect("写入新目录文件失败");
+
+        TaskQueue::new(None)
+            .run("dir-rollback", "dir-rollback", |context| async move {
+                snapshot.cleanup_created(&context);
+                Ok::<(), TaskError>(())
+            })
+            .await;
+
+        assert!(existing.join("keep.txt").is_file(), "已有目录应保留");
+        assert!(!created_root.exists(), "本次新建目录应被清理");
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rustup_system_rollback_script_restores_environment_and_cleans_new_dirs() {
+        let base = test_dir("rustup-script");
+        let base_dir = base.join("rust");
+        let rustup_home = base_dir.join("rustup");
+        let cargo_home = base_dir.join("cargo");
+        let bin_dir = cargo_home.join("bin");
+        fs::create_dir_all(&cargo_home).expect("创建已有 cargo 目录失败");
+
+        let dirs = DirectorySnapshot::capture([
+            base_dir.clone(),
+            rustup_home.clone(),
+            cargo_home.clone(),
+            bin_dir.clone(),
+        ]);
+        let state = ManagerRollback {
+            env: EnvSnapshot {
+                scope: InstallScope::System,
+                path: r"C:\Windows\system32;C:\Old".to_string(),
+                variables: vec![
+                    ("RUSTUP_HOME".to_string(), None),
+                    ("CARGO_HOME".to_string(), Some(r"C:\OldCargo".to_string())),
+                ],
+            },
+            previous_location: None,
+            dirs,
+        };
+        let paths = RustupPaths {
+            base_dir: Some(base_dir.clone()),
+            rustup_home: rustup_home.clone(),
+            cargo_home: cargo_home.clone(),
+            bin_dir: bin_dir.clone(),
+        };
+
+        let script = rustup_system_rollback_script(&state, &paths);
+        assert!(script.contains("self uninstall -y"), "{script}");
+        assert!(
+            script.contains(&format!(
+                "Remove-Item -LiteralPath '{}'",
+                rustup_home.display()
+            )),
+            "{script}"
+        );
+        assert!(
+            script.contains(&format!("Remove-Item -LiteralPath '{}'", bin_dir.display())),
+            "{script}"
+        );
+        assert!(
+            script.contains(
+                "SetEnvironmentVariable('Path', 'C:\\Windows\\system32;C:\\Old', 'Machine')"
+            ),
+            "{script}"
+        );
+        assert!(
+            script.contains("SetEnvironmentVariable('RUSTUP_HOME', $null, 'Machine')"),
+            "{script}"
+        );
+        assert!(
+            script.contains("SetEnvironmentVariable('CARGO_HOME', 'C:\\OldCargo', 'Machine')"),
+            "{script}"
+        );
+        // 安装前已存在的目录不能被脚本删除。
+        assert!(
+            !script.contains(&format!(
+                "Remove-Item -LiteralPath '{}'",
+                base_dir.display()
+            )),
+            "{script}"
+        );
+        assert!(
+            !script.contains(&format!(
+                "Remove-Item -LiteralPath '{}'",
+                cargo_home.display()
+            )),
+            "{script}"
+        );
+
+        let installed = ManagerRollback {
+            env: EnvSnapshot {
+                scope: InstallScope::System,
+                path: r"C:\Windows\system32".to_string(),
+                variables: Vec::new(),
+            },
+            previous_location: Some(r"C:\Program Files\Rust\bin\rustc.exe".to_string()),
+            dirs: DirectorySnapshot::capture([base_dir.clone()]),
+        };
+        let installed_script = rustup_system_rollback_script(&installed, &paths);
+        assert!(
+            !installed_script.contains("self uninstall"),
+            "{installed_script}"
+        );
+        assert!(
+            !installed_script.contains("Remove-Item"),
+            "{installed_script}"
+        );
+        assert!(
+            installed_script
+                .contains("SetEnvironmentVariable('Path', 'C:\\Windows\\system32', 'Machine')"),
+            "{installed_script}"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

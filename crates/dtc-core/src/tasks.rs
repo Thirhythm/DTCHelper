@@ -45,6 +45,24 @@ impl LogLevel {
     }
 }
 
+/// 按错误类型推荐的恢复动作。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RecommendedAction {
+    Retry,
+    SwitchSource,
+    Elevate,
+}
+
+impl RecommendedAction {
+    pub fn label(&self) -> &'static str {
+        match self {
+            Self::Retry => "重试",
+            Self::SwitchSource => "换源重试",
+            Self::Elevate => "提权重试",
+        }
+    }
+}
+
 /// 任务失败的分类，用于给出针对性的处理建议。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ErrorKind {
@@ -85,6 +103,17 @@ impl ErrorKind {
             Self::Integrity => Some("下载文件校验未通过，请切换下载源后重试"),
             Self::Canceled => None,
             Self::Other => None,
+        }
+    }
+
+    /// 按错误类型推荐的恢复动作；实际是否可用由调用方结合任务能力判断。
+    pub fn recommended_action(&self) -> RecommendedAction {
+        match self {
+            Self::Network | Self::Certificate | Self::Integrity => RecommendedAction::SwitchSource,
+            Self::Permission => RecommendedAction::Elevate,
+            Self::DiskFull | Self::NotFound | Self::Canceled | Self::Other => {
+                RecommendedAction::Retry
+            }
         }
     }
 }
@@ -246,6 +275,8 @@ pub struct TaskSnapshot {
     pub progress: Option<f64>,
     pub message: String,
     pub logs: Vec<LogEntry>,
+    /// 失败时的错误分类；成功或取消时为 None。
+    pub error_kind: Option<ErrorKind>,
 }
 
 struct TaskState {
@@ -255,6 +286,7 @@ struct TaskState {
     progress: Option<f64>,
     message: String,
     logs: Vec<LogEntry>,
+    error_kind: Option<ErrorKind>,
 }
 
 pub type EventSink = Arc<dyn Fn(TaskSnapshot) + Send + Sync>;
@@ -279,6 +311,7 @@ impl TaskContext {
                 progress: None,
                 message: "执行中".to_string(),
                 logs: Vec::new(),
+                error_kind: None,
             })),
             sink,
             canceled: Arc::new(AtomicBool::new(false)),
@@ -373,6 +406,16 @@ impl TaskContext {
         if let Ok(mut state) = self.state.lock() {
             state.status = status;
             state.message = message.to_string();
+            state.error_kind = None;
+        }
+        self.emit(true);
+    }
+
+    fn set_failed(&self, kind: ErrorKind) {
+        if let Ok(mut state) = self.state.lock() {
+            state.status = TaskStatus::Failed;
+            state.message = "执行失败".to_string();
+            state.error_kind = Some(kind);
         }
         self.emit(true);
     }
@@ -386,6 +429,7 @@ impl TaskContext {
                 progress: state.progress,
                 message: state.message.clone(),
                 logs: state.logs.clone(),
+                error_kind: state.error_kind,
             },
             Err(_) => TaskSnapshot {
                 id: String::new(),
@@ -394,6 +438,7 @@ impl TaskContext {
                 progress: None,
                 message: "任务状态不可用".to_string(),
                 logs: Vec::new(),
+                error_kind: Some(ErrorKind::Other),
             },
         }
     }
@@ -483,7 +528,7 @@ impl TaskQueue {
                 if let Some(hint) = error.hint() {
                     context.warning(format!("建议：{hint}"));
                 }
-                context.set_status(TaskStatus::Failed, "执行失败");
+                context.set_failed(error.kind);
                 TaskStatus::Failed
             }
         };
@@ -536,6 +581,55 @@ mod tests {
         let error = TaskError::failed("未知错误");
         assert_eq!(error.kind, ErrorKind::Other);
         assert!(error.hint().is_none());
+    }
+
+    #[test]
+    fn recommends_action_by_error_kind() {
+        assert_eq!(
+            ErrorKind::Network.recommended_action(),
+            RecommendedAction::SwitchSource
+        );
+        assert_eq!(
+            ErrorKind::Certificate.recommended_action(),
+            RecommendedAction::SwitchSource
+        );
+        assert_eq!(
+            ErrorKind::Integrity.recommended_action(),
+            RecommendedAction::SwitchSource
+        );
+        assert_eq!(
+            ErrorKind::Permission.recommended_action(),
+            RecommendedAction::Elevate
+        );
+        assert_eq!(
+            ErrorKind::DiskFull.recommended_action(),
+            RecommendedAction::Retry
+        );
+        assert_eq!(
+            ErrorKind::Canceled.recommended_action(),
+            RecommendedAction::Retry
+        );
+        assert_eq!(RecommendedAction::Elevate.label(), "提权重试");
+    }
+
+    #[tokio::test]
+    async fn failed_task_records_error_kind() {
+        let queue = TaskQueue::new(None);
+        let (status, snapshot) = queue
+            .run("deny", "权限失败", |_| async {
+                Err::<(), TaskError>(TaskError::new(ErrorKind::Permission, "拒绝访问"))
+            })
+            .await;
+        assert_eq!(status, TaskStatus::Failed);
+        assert_eq!(snapshot.error_kind, Some(ErrorKind::Permission));
+
+        let (status, snapshot) = queue
+            .run("deny", "重试成功", |_| async {
+                Ok::<(), TaskError>(())
+            })
+            .await;
+        assert_eq!(status, TaskStatus::Succeeded);
+        assert_eq!(snapshot.error_kind, None);
     }
 
     #[tokio::test]

@@ -265,10 +265,16 @@ impl DownloadClient {
             .unwrap_or(false)
     }
 
-    /// HEAD 请求并返回状态码（跟随重定向），用于地址可达性校验。
+    /// HEAD 请求并返回状态码（跟随重定向），用于地址可达性校验；
+    /// 服务器不支持 HEAD（405 / 501）时退回 GET。
     pub async fn probe(&self, url: &str, timeout: Duration) -> Result<u16, DownloadError> {
         let response = self.send(url, timeout, true, None).await?;
-        Ok(response.status().as_u16())
+        let status = response.status().as_u16();
+        if matches!(status, 405 | 501) {
+            let response = self.send(url, timeout, false, None).await?;
+            return Ok(response.status().as_u16());
+        }
+        Ok(status)
     }
 
     /// 下载文件到 `destination`，先写入 `.part` 再重命名。

@@ -105,6 +105,48 @@ impl UninstallService {
     }
 }
 
+/// 安装失败后的残留清理：只调用安装器/包管理器自身的卸载能力，
+/// 不处理快捷方式、PATH 与软件源环境变量（由安装回滚单独恢复）。
+pub async fn cleanup_partial_install(
+    request: UninstallRequest<'_>,
+    context: &TaskContext,
+) -> Result<(), TaskError> {
+    let tool = request.tool;
+    let scope = request.scope;
+    let action = tool.install_for(scope).ok_or_else(|| {
+        TaskError::failed(format!("{} 未配置{}安装方式", tool.name, scope.label()))
+    })?;
+
+    match action.mode {
+        InstallMode::Portable => Ok(()),
+        InstallMode::Installer => {
+            if has_script(tool) {
+                run_custom_uninstall(tool, context).await
+            } else {
+                match run_registered_uninstaller(&request, context).await {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        context.log(format!("跳过残留清理：{error}"));
+                        Ok(())
+                    }
+                }
+            }
+        }
+        InstallMode::Manager => {
+            if action.manager.as_deref() == Some("npm") {
+                if has_script(tool) {
+                    run_custom_uninstall(tool, context).await
+                } else {
+                    context.log("未配置 npm 卸载脚本，跳过残留清理");
+                    Ok(())
+                }
+            } else {
+                Ok(())
+            }
+        }
+    }
+}
+
 fn has_script(tool: &ToolDefinition) -> bool {
     tool.uninstall
         .as_ref()

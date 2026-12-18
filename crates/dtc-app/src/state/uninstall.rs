@@ -117,7 +117,11 @@ impl App {
                     )
                     .await?;
 
-                    let info = ToolDetector::detect(&tool_for_task).await;
+                    let latest = inner
+                        .lock()
+                        .map(|guard| guard.latest_versions.clone())
+                        .unwrap_or_default();
+                    let info = ToolDetector::detect_with_latest(&tool_for_task, &latest).await;
                     if let Ok(mut inner) = inner.lock() {
                         inner.settings.remove_install(&tool_for_task.id);
                         let _ = inner.settings.save(&DataPaths::settings_file());

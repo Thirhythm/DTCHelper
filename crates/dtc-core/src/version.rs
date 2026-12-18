@@ -865,6 +865,42 @@ fn render(
     render_template(template, &all)
 }
 
+/// 镜像可达性探测地址：优先使用版本来源中首个引用 `{{mirror}}` 的地址模板，
+/// 无法渲染时退回镜像基础地址本身。
+pub fn mirror_probe_url(tool: &ToolDefinition, mirror_base_url: &str) -> Option<String> {
+    let base = path_utils::trim_url(mirror_base_url);
+    if base.is_empty() {
+        return None;
+    }
+    let variables = tool.builtin_variables();
+    let mut templates: Vec<&str> = Vec::new();
+    for source in tool
+        .version
+        .sources
+        .iter()
+        .chain(tool.version.list_sources.iter())
+    {
+        templates.extend(source.urls.iter().map(String::as_str));
+        if let Some(listing) = source.listing.as_deref() {
+            templates.push(listing);
+        }
+        if let Some(api) = source.api.as_deref() {
+            templates.push(api);
+        }
+    }
+    for template in templates
+        .iter()
+        .filter(|template| template.contains("{{mirror}}"))
+    {
+        if let Ok(url) = render(template, mirror_base_url, &variables, &[]) {
+            if url.starts_with("http://") || url.starts_with("https://") {
+                return Some(url);
+            }
+        }
+    }
+    Some(base)
+}
+
 fn build_regex(pattern: &str) -> Result<regex::Regex, String> {
     regex::RegexBuilder::new(pattern)
         .multi_line(true)
@@ -1181,5 +1217,21 @@ mod tests {
         assert!(compare_versions("21.0.12+8", "21.0.12.1+1") < 0);
         assert!(same_major_minor("1.2.3", "1.2.9"));
         assert!(!same_major_minor("1", "1.2"));
+    }
+
+    #[test]
+    fn renders_mirror_template_for_probe() {
+        let assets = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("toolchains");
+        let registry = crate::registry::ToolRegistry::load(&assets, None);
+        let node = registry.by_id("node").expect("应存在 node 配置");
+        assert_eq!(
+            mirror_probe_url(node, "https://mirror.example.com/node/").as_deref(),
+            Some("https://mirror.example.com/node/index.json")
+        );
+        assert!(mirror_probe_url(node, "   ").is_none());
     }
 }

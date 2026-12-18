@@ -12,16 +12,16 @@
 | --- | --- | --- |
 | 安装包完整性校验 | 已支持 `artifacts.*.sha256`（直接给出哈希）与 `artifacts.*.checksums`（读取 `SHASUMS256.txt` 等校验文件）；未配置时跳过校验 | 为更多工具补充校验配置；后续可接入版本 API 自带摘要（如 Go JSON、GitHub Release digest） |
 | 断点续传与重试 | 下载保留同源 `.part`，通过 `Range`/206 续传；网络中断、超时或连接提前关闭时按 600ms / 1.2s / 2.4s 指数退避自动重试（最多 3 次），重试仍从断点继续 | 后续可把重试次数与退避做成设置项 |
-| 镜像 failover | 首选用户选择的镜像，下载/校验失败后按设置页配置的回退顺序自动切换；未配置时按 YAML `mirrors` 顺序；每个镜像的成功/失败次数写入 `mirror_stats.json` 并在设置页展示失败率 | 后续可按失败率自动调整回退顺序 |
-| 自定义镜像 | 已修正：`mirror_url` 现在会透传到安装编排，`custom` 不再回落到默认镜像；自定义镜像失败并回退到内置镜像时，任务日志会明确提示「自定义镜像不可用，已回退到 XX」 | 可在安装对话框中提前做自定义地址可达性探测 |
-| 安装事务化 | 已实现：解压到 staging 后先备份旧版本目录，切换入口、PATH、环境变量任一步失败都会恢复旧版本、入口联接与版本记录；全部成功后才清理旧版本 | 补充非便携模式（installer / manager）的失败回滚策略 |
+| 镜像 failover | 首选用户选择的镜像，下载/校验失败后按失败率自动排列其余镜像（拉普拉斯平滑，同分按设置页回退顺序 / YAML 顺序）；每个镜像按地址记录成功/失败次数写入 `mirror_stats.json` 并在设置页展示失败率 | 可加入时间衰减窗口，避免历史失败长期影响排序 |
+| 自定义镜像 | 已修正：`mirror_url` 现在会透传到安装编排，`custom` 不再回落到默认镜像；自定义镜像失败并回退到内置镜像时，任务日志会明确提示「自定义镜像不可用，已回退到 XX」；安装对话框输入或选择自定义镜像时异步探测版本源地址可达性并显示结果（不可达仅提示，不阻止安装） | 可支持为自定义镜像单独配置版本来源 |
+| 安装事务化 | 已实现：便携模式解压到 staging 后先备份旧版本目录，切换入口、PATH、环境变量任一步失败都会恢复旧版本、入口联接与版本记录；installer / manager 模式安装前快照 PATH、相关环境变量与目录存在性，失败时恢复环境并清理本次残留，已有旧安装保留不卸载；UAC 取消等未产生副作用的失败不触发回滚 | 可按需扩展安装目录级备份与更多包管理器的清理脚本 |
 | 下载缓存复用 | 已实现：已存在缓存文件且配置了 SHA-256 时先校验，通过即跳过下载；未配置校验的工具仍重新下载 | 为更多工具补充校验配置，扩大缓存复用范围 |
-| 结构化错误 | 已实现 `ErrorKind`（网络 / 证书 / 权限 / 磁盘满 / 未找到 / 完整性），任务失败时给出处理建议；任务中心支持「重试」与「换源重试」 | 继续增加「提权重试」与按错误类型自动推荐操作 |
+| 结构化错误 | 已实现 `ErrorKind`（网络 / 证书 / 权限 / 磁盘满 / 未找到 / 完整性），任务失败时给出处理建议；任务中心支持「重试」「换源重试」与「提权重试」，并按错误类型自动推荐操作（网络/证书/完整性 → 换源重试，权限 → 提权重试，不可用时回退重试） | 可继续按错误类型推荐环境体检修复、缓存清理等一键操作 |
 | 落盘日志与崩溃捕获 | 已实现 `logs/app.log` 大小轮转（2 MB × 3 份）、任务日志落盘、panic hook 记录调用栈；设置页可打开日志目录 | 增加应用内日志查看与“一键打包反馈” |
 
 ## 二、正确性与体验
 
-1. **“可升级”依赖静态 YAML**：`detection.rs` 用配置里的 `version.fallback` 比较版本；配置不随发版更新就永远显示“已是最新”。建议改为在线最新版本 + TTL 缓存，失败时回退静态值。
+1. **“可升级”依赖静态 YAML**：已实现。`detection.rs` 优先使用在线最新版本比较；在线结果按工具 id + 镜像地址写入 `version_cache.json`（TTL 6 小时），过期或缺失时后台刷新，失败回退配置里的 `version.fallback`。
 2. **版本列表无缓存**：每次打开安装对话框、切换镜像都会重新请求网络，且每次新建 `DownloadClient`。建议加内存/磁盘 TTL 缓存与预取。
 3. **图标启动即下载**：启动时对未缓存工具批量发请求（当前 56 个）。建议延后到进入安装页或空闲时，或内嵌热门图标。
 4. **工具列表搜索/筛选**：已实现。首页与安装页新增搜索栏（`components/search_bar.slint`），按名称、标识、描述与分类匹配；安装页支持「仅已安装」筛选与「按名称排序」，搜索时自动展开命中分类，无匹配时显示空状态提示。
@@ -30,7 +30,7 @@
 
 ## 三、架构与工程
 
-1. **拆分巨型文件**：已拆分。`crates/dtc-app/src/state.rs` 从约 95 KB 降到约 22 KB，仅保留类型、启动、回调绑定与公共骨架；其余逻辑拆入 `state/dialog.rs`（安装对话框）、`state/view.rs`（列表/设置模型）、`state/tasks.rs`（任务与重试）、`state/flows.rs`、`state/uninstall.rs`、`state/icons.rs`。Slint 侧 `app.slint` 从约 2100 行降到约 690 行，抽出了 `components/` 下的 `models`、`icons`、`widgets`、`tool_list`、`settings_page`、`install_dialog`、`task_center`、`confirm_dialog`。后续可继续把 `dialog.rs`（约 1200 行）中的表单刷新与确认/编排再拆一层。
+1. **拆分巨型文件**：已拆分。`crates/dtc-app/src/state.rs` 从约 95 KB 降到约 22 KB，仅保留类型、启动、回调绑定与公共骨架；其余逻辑拆入 `state/dialog/`（安装对话框，按入口交互、表单刷新、版本加载、确认编排拆分）、`state/view.rs`（列表/设置模型）、`state/tasks.rs`（任务与重试）、`state/flows.rs`、`state/uninstall.rs`、`state/icons.rs`。Slint 侧 `app.slint` 从约 2100 行降到约 690 行，抽出了 `components/` 下的 `models`、`icons`、`widgets`、`tool_list`、`settings_page`、`install_dialog`、`task_center`、`confirm_dialog`。`dialog` 已按同类逻辑再拆一层，后续可继续收敛 `Inner + Mutex` 数据流。
 2. **数据流改造**：当前是 `Inner + Mutex + 多个 refresh_*` 手工同步；可引入 `AppEvent` 枚举 + 单向数据流，把“业务结果 → UI 状态”的刷新收敛到一处。
 3. **CI 与质量门禁**：已新增 `rustfmt.toml` 与 `.github/workflows/ci.yml`（Windows runner，`fmt --check` → `clippy -D warnings` → `test`），并修复了全仓库 clippy 告警、统一了格式。后续可再加 `cargo-deny` / `cargo-audit`，并让 `export.ps1` 在 tag 触发时自动产出 Release。
 4. **测试韧性**：`toolchain_assets.rs` 硬编码内置工具数量（56），新增工具必须改测试；可改为遍历目录断言。版本解析建议使用录制的 HTML/JSON fixture 做离线快照测试。
@@ -49,11 +49,11 @@
 ## 五、建议顺序
 
 1. 校验 + 镜像 failover + 断点续传（已落地；回退顺序、失败统计与自动重试已补齐，继续补工具校验配置）。
-2. 下载缓存复用 + 便携安装失败回滚（已落地，继续覆盖 installer / manager 模式）。
-3. 落盘日志与崩溃捕获、结构化错误（已落地，可继续做界面重试按钮与日志查看）。
+2. 下载缓存复用 + 安装事务化回滚（已落地：便携模式目录级回滚，installer / manager 模式环境与残留回滚）。
+3. 落盘日志与崩溃捕获、结构化错误（已落地：界面重试按钮、换源重试、提权重试与按错误类型推荐操作；日志查看待扩展）。
 4. 拆 `state.rs` / `app.slint` + 建 CI（已落地，可继续加 cargo-deny / Release 流程）。
 5. 产品功能：搜索与筛选已完成；后续推进多版本切换、CLI、自更新等。
-6. 环境体检（已落地）：PATH、版本目录、入口联接与环境变量检查，可继续扩展“提权重试”“按错误类型推荐修复”。
+6. 环境体检（已落地，已补齐提权重试与错误类型推荐）：PATH、版本目录、入口联接与环境变量检查，可继续扩展按错误类型推荐修复。
 
 ## 六、本次已落地的改动
 
@@ -112,3 +112,48 @@
 - **设置页**：新增「下载源」分组，可输入逗号分隔的回退顺序（回车或「保存」生效、「重置」清空），下方展示按尝试次数排序的镜像失败率摘要。
 - **测试**：新增下载退避/可重试分类、镜像顺序排序、统计读写与损坏容错、回退顺序解析共 5 项测试；`cargo fmt`、`clippy -D warnings` 与全部测试通过。
 
+## 十一、安装事务化：installer / manager 模式失败回滚（2026-12-18）
+
+- **安装前快照**：`crates/dtc-core/src/install.rs` 新增 `EnvSnapshot`（记录目标范围 PATH 与本次涉及的变量）、`DirectorySnapshot`（记录目录安装前是否存在，回滚只清理本次新建目录）；`detection.rs` 新增 `ToolDetector::installed_location` 做轻量安装前定位，不执行版本探测。
+- **installer 模式**：安装程序失败或取消后恢复 PATH 与 `action.env` 变量；安装前不存在该工具时，复用卸载层新增的 `uninstall::cleanup_partial_install`（自定义脚本或注册表静默卸载项）清理残留，安装前已存在旧版本则保留现有安装不卸载。
+- **manager / npm 模式**：失败时调用 npm 卸载脚本清理全局包、删除本次新建的 PATH 目录并恢复环境变量；安装前已存在旧版本时不执行卸载。
+- **manager / rustup 模式**：
+  - 用户级：尝试执行 `rustup self uninstall -y`，清理本次新建的 `~/.rustup`、`~/.cargo` 及其 `bin` 目录，恢复用户 PATH 与环境变量；
+  - 系统级：通过单次提权脚本清理残留目录、执行 rustup 自卸载，并把 Machine `Path`、`RUSTUP_HOME`、`CARGO_HOME` 恢复到安装前快照；已存在的目录不删除。
+- **副作用判定**：新增内部 `StepFailure` 区分“已执行但失败”与“未产生副作用即失败”（如取消 UAC、进程启动失败），后者不触发回滚，避免重复弹窗或误清理。
+- **软件源环境变量**：`configure_package_source` 写入中途失败时恢复本次已修改的用户环境变量。
+- **测试**：新增环境变量快照去重、目录快照只删除新建目录、系统级 rustup 回滚脚本内容（含保留已有目录与旧安装不清理）共 3 项单元测试；`cargo fmt --check`、`clippy -D warnings` 与全部测试通过。
+
+
+## 十二、镜像策略完善（2026-12-18）
+
+- **统计按镜像地址隔离**：`crates/dtc-core/src/mirror_stats.rs` 改为以规范化后的 `baseUrl` 作为统计键，记录 `id` / `name` / `baseUrl` 与成功/失败次数，避免不同工具的同名镜像（如多个 `official`）互相污染；旧版按 id 存放的 `mirror_stats.json` 仍可读取，设置页摘要附带主机名便于区分。
+- **按失败率自动排序**：新增拉普拉斯平滑得分 `(failures + 1) / (attempts + 2)`（无记录为 0.5）；`install.rs` 的 `ordered_mirrors` 按得分升序排列剩余镜像，同分时按用户配置的回退顺序 / YAML 顺序；用户当前选择的镜像始终在首位。
+- **自定义镜像可达性探测**：新增 `version::mirror_probe_url`，优先渲染版本来源中首个引用 `{{mirror}}` 的地址模板，无法渲染时退回基础地址；安装对话框输入自定义地址（450ms 防抖）或切换到自定义镜像时异步 HEAD 探测（服务器不支持 HEAD 时退回 GET），界面显示「检测中… / 地址可达（HTTP xxx）/ 地址不可用 / 无法连接」。探测结果仅作提示，不阻止继续安装，过期请求通过代次与请求序号丢弃。
+- **测试**：新增统计按地址隔离与排序得分、旧格式兼容、按失败率重排回退镜像、自定义镜像探测地址模板渲染共 4 项测试；`cargo fmt --check`、`clippy -D warnings` 与全部测试通过。
+
+## 十三、在线最新版本 + TTL 缓存（2026-12-18）
+
+- **缓存模块**：新增 `crates/dtc-core/src/version_cache.rs`，`version_cache.json` 按「工具 id + 规范化镜像地址」保存 `version` / `downloadUrl` / `updatedAt`；默认 TTL 6 小时，命中新鲜缓存不再发起网络请求，过期后重新解析并覆盖；写入采用临时文件改名，文件损坏或缺字段按空缓存处理。解析失败不写缓存，由调用方回退静态 `version.fallback`。
+- **检测判断**：`detection.rs` 新增 `detect_all_with_latest` / `detect_with_latest` 与 `apply_latest_versions`，可升级判断优先取在线最新版本，缺失时回退 `version.fallback`；在线版本更新后无需重新执行版本探测即可刷新已安装工具的“可升级”状态与提示文案。
+- **安装编排**：`install.rs` 解析最新版本改为走 `resolve_cached`，与检测共用同一份缓存，缓存命中时连带复用直接下载地址（如 GitHub Release 资产地址）。
+- **界面流程**：新增 `crates/dtc-app/src/state/versions.rs`；启动/重载时先用缓存中仍新鲜的版本参与检测，检测结束后仅对已安装且缓存缺失或过期的工具按每批 4 个并发刷新在线版本，逐个写回缓存并就地更新列表；安装完成后同样补一次刷新，卸载后沿用已有在线版本。刷新失败保持静态 fallback 显示。
+- **测试**：新增缓存 TTL 过期与磁盘持久化、损坏文件容错与默认镜像映射、在线版本优先于静态 fallback、更新已检测结果共 4 项测试；`cargo fmt`、`clippy -D warnings` 与全部测试通过。
+
+## 十四、安装对话框二层拆分（2026-12-18）
+
+- **目录化**：`crates/dtc-app/src/state/dialog.rs`（约 1300 行）拆为 `state/dialog/`：
+  - `mod.rs`（约 555 行）：对话框打开、步骤/镜像/包源切换、自定义镜像可达性探测、各选项勾选回调与共享辅助（版本标签、安装方式文案、镜像解析、URL 校验）；
+  - `form.rs`（约 262 行）：`refresh_dialog` 表单同步、自定义探测结果局部刷新、依赖行展平与编辑器展示名；
+  - `versions.rs`（约 135 行）：主工具与依赖版本列表的异步加载、请求序号防过期；
+  - `confirm.rs`（约 384 行）：`confirm_install` 依赖 → 编辑器 → 主工具步骤编排、配置落盘与 `spawn_install_steps` 顺序执行。
+- **可见性**：跨模块调用的方法改为 `pub(in crate::state)`，其余保留 `pub(super)`，外部调用方（`state.rs`、`state/tasks.rs`）无需改动。
+- **校验**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace` 全部通过。
+
+## 十五、错误处理增强（2026-12-18）
+
+- **错误类型透传**：`crates/dtc-core/src/tasks.rs` 新增 `TaskSnapshot.error_kind`，任务失败时记录 `ErrorKind`（成功或取消为 `None`），供界面按类型推荐操作。
+- **推荐动作**：新增 `RecommendedAction`（重试 / 换源重试 / 提权重试）与 `ErrorKind::recommended_action()`：网络、证书、完整性推荐换源重试，权限推荐提权重试，磁盘满、未找到、取消与其他推荐重试；应用层结合任务可用能力回退（无法换源或提权时退回重试，不可重试则无推荐）。推荐操作在任务中心以主按钮样式高亮，并在消息下方显示「建议：换源重试 / 提权重试」。
+- **提权重试**：`crates/dtc-app/src/state/tasks.rs` 新增 `elevated_step`；仅当安装步骤为用户级、工具配置了系统级 `installer`（且具备系统级安装包或镜像覆盖）或 `rustup` 管理器时可用，切换为 `InstallScope::System` 并丢弃只对原范围有效的 `download_url`，由现有安装编排触发 UAC；便携式与 npm 全局安装不提供提权。`retry-task` 新增模式 `2` 对应提权重试。
+- **界面**：`crates/dtc-ui/ui/components/task_center.slint` 与 `app.slint` 新增 `selected-task-can-elevate-retry`、`selected-task-recommended-action`、`selected-task-recommendation` 属性及「提权重试」按钮。
+- **测试**：新增错误类型推荐映射、失败任务记录 `error_kind`、用户级步骤提权转换（node / rustup 支持，便携式与 npm 不支持，已系统级不再提供）与按错误类型/能力解析推荐动作共 4 项测试；`cargo fmt --check`、`clippy -D warnings` 与全部测试通过。
