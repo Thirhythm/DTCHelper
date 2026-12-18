@@ -6,10 +6,14 @@
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::{Map, Value, json};
 
 use crate::win::paths::DataPaths;
+
+/// 镜像统计的时间衰减半衰期：7 天前的尝试权重减半。
+pub const HALF_LIFE_SECS: u64 = 7 * 24 * 60 * 60;
 
 /// 单个镜像的累计尝试结果。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -19,6 +23,8 @@ pub struct MirrorStat {
     pub base_url: String,
     pub successes: u64,
     pub failures: u64,
+    /// 最近一次更新时间的 Unix 时间戳（秒）；0 表示旧版记录未带时间。
+    pub last_updated: u64,
 }
 
 impl MirrorStat {
@@ -37,6 +43,41 @@ impl MirrorStat {
     /// 拉普拉斯平滑后的失败概率：无记录为 0.5，成功降低、失败升高。
     pub fn rank_score(&self) -> f64 {
         (self.failures as f64 + 1.0) / (self.attempts() as f64 + 2.0)
+    }
+
+    /// 距最近一次更新的时间衰减权重（旧记录无时间戳时不衰减）。
+    fn decay_weight(&self, now: u64) -> f64 {
+        if self.last_updated == 0 || now <= self.last_updated {
+            return 1.0;
+        }
+        let elapsed = (now - self.last_updated) as f64;
+        0.5_f64.powf(elapsed / HALF_LIFE_SECS as f64)
+    }
+
+    /// 按当前时间衰减后的（成功, 失败）权重。
+    pub fn decayed_counts(&self, now: u64) -> (f64, f64) {
+        let weight = self.decay_weight(now);
+        (
+            self.successes as f64 * weight,
+            self.failures as f64 * weight,
+        )
+    }
+
+    /// 时间衰减后的失败率（展示用）。
+    pub fn failure_rate_at(&self, now: u64) -> f64 {
+        let (successes, failures) = self.decayed_counts(now);
+        let attempts = successes + failures;
+        if attempts <= 0.0 {
+            0.0
+        } else {
+            failures / attempts
+        }
+    }
+
+    /// 时间衰减后的拉普拉斯平滑得分：旧的历史失败会随时间淡出。
+    pub fn rank_score_at(&self, now: u64) -> f64 {
+        let (successes, failures) = self.decayed_counts(now);
+        (failures + 1.0) / (successes + failures + 2.0)
     }
 }
 
@@ -61,12 +102,17 @@ pub fn stat_key(id: &str, base_url: &str) -> String {
 
 /// 按镜像地址查询自动排序得分；没有记录时返回中性值 0.5。
 pub fn score_for(stats: &BTreeMap<String, MirrorStat>, base_url: &str) -> f64 {
+    score_for_at(stats, base_url, now_seconds())
+}
+
+/// 按指定时间计算衰减后的自动排序得分。
+pub fn score_for_at(stats: &BTreeMap<String, MirrorStat>, base_url: &str, now: u64) -> f64 {
     stats
         .get(&stat_key("", base_url))
         .filter(|stat| stat.attempts() > 0)
         .map_or_else(
             || MirrorStat::default().rank_score(),
-            MirrorStat::rank_score,
+            |stat| stat.rank_score_at(now),
         )
 }
 
@@ -113,11 +159,12 @@ fn format_summary_item(stat: &MirrorStat) -> String {
         Some(host) if !label.contains(&host) => format!("{label}（{host}）"),
         _ => label.to_string(),
     };
+    let now = now_seconds();
     format!(
-        "{label} 失败 {}/{}（{:.0}%）",
+        "{label} 失败 {}/{}（近期 {:.0}%）",
         stat.failures,
         stat.attempts(),
-        stat.failure_rate() * 100.0
+        stat.failure_rate_at(now) * 100.0
     )
 }
 
@@ -154,6 +201,7 @@ fn load_from(path: &Path) -> BTreeMap<String, MirrorStat> {
                     .to_string(),
                 successes: item.get("successes").and_then(Value::as_u64).unwrap_or(0),
                 failures: item.get("failures").and_then(Value::as_u64).unwrap_or(0),
+                last_updated: item.get("lastUpdated").and_then(Value::as_u64).unwrap_or(0),
             },
         );
     }
@@ -166,6 +214,24 @@ fn record_at(
     mirror_name: &str,
     base_url: &str,
     success: bool,
+) -> Option<MirrorStat> {
+    record_at_with_time(
+        path,
+        mirror_id,
+        mirror_name,
+        base_url,
+        success,
+        now_seconds(),
+    )
+}
+
+fn record_at_with_time(
+    path: &Path,
+    mirror_id: &str,
+    mirror_name: &str,
+    base_url: &str,
+    success: bool,
+    now: u64,
 ) -> Option<MirrorStat> {
     let id = mirror_id.trim();
     let base = normalize_base_url(base_url);
@@ -185,11 +251,18 @@ fn record_at(
     if !base.is_empty() {
         entry.base_url = base;
     }
+    // 先把历史计数按半衰期衰减再加本次结果，避免旧失败长期影响排序。
+    let weight = entry.decay_weight(now);
+    if weight < 1.0 {
+        entry.successes = (entry.successes as f64 * weight).round() as u64;
+        entry.failures = (entry.failures as f64 * weight).round() as u64;
+    }
     if success {
         entry.successes += 1;
     } else {
         entry.failures += 1;
     }
+    entry.last_updated = now;
     let latest = entry.clone();
     save_to(path, &stats);
     Some(latest)
@@ -209,6 +282,7 @@ fn save_to(path: &Path, stats: &BTreeMap<String, MirrorStat>) {
                 "baseUrl": stat.base_url,
                 "successes": stat.successes,
                 "failures": stat.failures,
+                "lastUpdated": stat.last_updated,
             }),
         );
     }
@@ -225,10 +299,16 @@ fn save_to(path: &Path, stats: &BTreeMap<String, MirrorStat>) {
     let _ = fs::rename(&temporary, path);
 }
 
+fn now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_secs())
+        .unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn test_file(name: &str) -> PathBuf {
         let stamp = SystemTime::now()
@@ -320,6 +400,73 @@ mod tests {
         assert_eq!(stat.id, "npmmirror");
         assert_eq!(stat.successes, 2);
         assert_eq!(stat.failures, 1);
+        let _ = fs::remove_dir_all(path.parent().expect("父目录"));
+    }
+
+    #[test]
+    fn old_failures_decay_toward_neutral_rank() {
+        let now = 2_000_000_000;
+        let stale = MirrorStat {
+            id: "old".to_string(),
+            name: "旧镜像".to_string(),
+            base_url: "https://old.example".to_string(),
+            successes: 10,
+            failures: 20,
+            last_updated: now - 10 * HALF_LIFE_SECS,
+        };
+        assert!((stale.rank_score_at(now) - 0.5).abs() < 0.02);
+        assert!(stale.rank_score_at(now) < stale.rank_score());
+
+        let recent = MirrorStat {
+            id: "recent".to_string(),
+            name: "新镜像".to_string(),
+            base_url: "https://recent.example".to_string(),
+            successes: 0,
+            failures: 20,
+            last_updated: now,
+        };
+        assert!(recent.rank_score_at(now) > stale.rank_score_at(now));
+
+        let mut stats = BTreeMap::new();
+        stats.insert(stat_key("old", &stale.base_url), stale.clone());
+        stats.insert(stat_key("recent", &recent.base_url), recent.clone());
+        assert!(
+            score_for_at(&stats, &stale.base_url, now)
+                < score_for_at(&stats, &recent.base_url, now)
+        );
+        let (weighted_successes, weighted_failures) = stale.decayed_counts(now);
+        assert!(weighted_successes < stale.successes as f64);
+        assert!(weighted_failures < stale.failures as f64);
+    }
+
+    #[test]
+    fn recording_new_outcome_decays_history_before_adding() {
+        let path = test_file("decay-record");
+        let now = 2_000_000_000;
+        let url = "https://decay.example/dist";
+        // 很久以前：成功、失败各 10 次，历史失败率 50%。
+        let old = now - 10 * HALF_LIFE_SECS;
+        let mut stats = BTreeMap::new();
+        stats.insert(
+            stat_key("decay", url),
+            MirrorStat {
+                id: "decay".to_string(),
+                name: "decay".to_string(),
+                base_url: url.to_string(),
+                successes: 10,
+                failures: 10,
+                last_updated: old,
+            },
+        );
+        save_to(&path, &stats);
+
+        // 现在新增一次失败：旧计数衰减到约 0，失败率应接近 100%。
+        let latest =
+            record_at_with_time(&path, "decay", "decay", url, false, now).expect("应返回最新统计");
+        assert_eq!(latest.successes, 0);
+        assert!(latest.failures <= 1);
+        assert!(latest.failure_rate() > 0.9);
+        assert!(latest.rank_score() > 0.5);
         let _ = fs::remove_dir_all(path.parent().expect("父目录"));
     }
 }

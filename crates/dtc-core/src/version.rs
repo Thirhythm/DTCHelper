@@ -8,6 +8,7 @@ use crate::models::{
     SourceOrder, SourceType, ToolDefinition, VersionFilter, VersionSource, render_template,
 };
 use crate::win::download::DownloadClient;
+use crate::win::hash;
 use crate::win::path_utils;
 
 const FETCH_TIMEOUT: Duration = Duration::from_secs(60);
@@ -75,12 +76,54 @@ pub struct ResolvedVersion {
     pub note: Option<String>,
     /// 无法由版本号推导下载地址时，直接返回解析出的地址。
     pub download_url: Option<String>,
+    /// 版本 API 自带的文件摘要（如 GitHub Release `assets[].digest`、Go JSON
+    /// `files[].sha256`），按文件名匹配后用于完整性校验。
+    pub digests: Vec<VersionDigest>,
 }
 
 #[derive(Debug, Clone)]
 pub struct VersionEntry {
     pub version: String,
     pub download_url: Option<String>,
+    pub digests: Vec<VersionDigest>,
+}
+
+/// 版本 API 提供的单个文件 SHA-256。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VersionDigest {
+    pub file_name: String,
+    pub sha256: String,
+}
+
+impl VersionEntry {
+    /// 按安装包文件名选取版本 API 提供的 SHA-256。
+    pub fn digest_for(&self, file_name: &str) -> Option<String> {
+        digest_for(&self.digests, file_name)
+    }
+}
+
+impl ResolvedVersion {
+    /// 按安装包文件名选取版本 API 提供的 SHA-256。
+    pub fn digest_for(&self, file_name: &str) -> Option<String> {
+        digest_for(&self.digests, file_name)
+    }
+}
+
+/// 从摘要列表中按文件名匹配 SHA-256；先精确匹配，再忽略大小写。
+pub fn digest_for(digests: &[VersionDigest], file_name: &str) -> Option<String> {
+    let target = file_name.trim();
+    if target.is_empty() {
+        return None;
+    }
+    digests
+        .iter()
+        .find(|item| item.file_name == target)
+        .or_else(|| {
+            digests
+                .iter()
+                .find(|item| item.file_name.eq_ignore_ascii_case(target))
+        })
+        .map(|item| item.sha256.clone())
 }
 
 pub struct VersionResolver<'a> {
@@ -184,6 +227,7 @@ impl<'a> VersionResolver<'a> {
                 from_fallback: true,
                 note: Some("无法从镜像获取最新版本".to_string()),
                 download_url: None,
+                digests: Vec::new(),
             });
         }
 
@@ -229,6 +273,7 @@ impl<'a> VersionResolver<'a> {
                     vec![VersionEntry {
                         version,
                         download_url: None,
+                        digests: Vec::new(),
                     }]
                 })
                 .unwrap_or_default(),
@@ -257,6 +302,7 @@ impl<'a> VersionResolver<'a> {
                 from_fallback: false,
                 note: None,
                 download_url: None,
+                digests: Vec::new(),
             })),
             SourceType::JsonIndex => Ok(None),
         }
@@ -336,6 +382,7 @@ impl<'a> VersionResolver<'a> {
                 from_fallback: false,
                 note: None,
                 download_url: download_field(selected, source),
+                digests: extract_digests(selected),
             }));
         }
         Ok(None)
@@ -391,6 +438,7 @@ impl<'a> VersionResolver<'a> {
                             from_fallback: false,
                             note: None,
                             download_url: None,
+                            digests: Vec::new(),
                         }));
                     }
                 }
@@ -401,6 +449,7 @@ impl<'a> VersionResolver<'a> {
                 from_fallback: false,
                 note: None,
                 download_url: None,
+                digests: Vec::new(),
             }));
         }
         Ok(None)
@@ -470,6 +519,7 @@ impl<'a> VersionResolver<'a> {
                 from_fallback: false,
                 note: None,
                 download_url,
+                digests: Vec::new(),
             }));
         }
         Ok(None)
@@ -512,6 +562,7 @@ impl<'a> VersionResolver<'a> {
                             from_fallback: false,
                             note: None,
                             download_url: Some(download_url),
+                            digests: Vec::new(),
                         }));
                     }
                 }
@@ -555,6 +606,7 @@ impl<'a> VersionResolver<'a> {
                     from_fallback: false,
                     note: None,
                     download_url: Some(download_url),
+                    digests: extract_digests(asset),
                 }));
             }
         }
@@ -604,6 +656,7 @@ impl<'a> VersionResolver<'a> {
                 entries.push(VersionEntry {
                     version: value,
                     download_url,
+                    digests: extract_digests(item),
                 });
             }
         }
@@ -657,6 +710,7 @@ impl<'a> VersionResolver<'a> {
                 entries.push(VersionEntry {
                     version,
                     download_url,
+                    digests: Vec::new(),
                 });
             }
         }
@@ -716,6 +770,7 @@ impl<'a> VersionResolver<'a> {
                 entries.push(VersionEntry {
                     version,
                     download_url,
+                    digests: Vec::new(),
                 });
             }
         }
@@ -740,7 +795,9 @@ impl<'a> VersionResolver<'a> {
 
         let mut entries: Vec<VersionEntry> = Vec::new();
         let mut seen: Vec<String> = Vec::new();
-        let mut add = |version: String, download_url: Option<String>| {
+        let mut add = |version: String,
+                       download_url: Option<String>,
+                       digests: Vec<crate::version::VersionDigest>| {
             if version.is_empty() || seen.contains(&version) {
                 return;
             }
@@ -748,6 +805,7 @@ impl<'a> VersionResolver<'a> {
             entries.push(VersionEntry {
                 version,
                 download_url,
+                digests,
             });
         };
 
@@ -790,7 +848,7 @@ impl<'a> VersionResolver<'a> {
                                 ],
                             )
                             .ok();
-                            add(version, download_url);
+                            add(version, download_url, extract_digests(asset));
                             break;
                         }
                     }
@@ -812,7 +870,7 @@ impl<'a> VersionResolver<'a> {
                             &[("asset".to_string(), asset)],
                         )
                         .ok();
-                        add(version, download_url);
+                        add(version, download_url, Vec::new());
                     }
                 }
             }
@@ -873,6 +931,7 @@ impl<'a> VersionResolver<'a> {
                         entries.push(VersionEntry {
                             version: value,
                             download_url: None,
+                            digests: extract_digests(child_item),
                         });
                     }
                 }
@@ -1072,6 +1131,83 @@ fn value_to_text(value: Option<&Value>) -> String {
         Some(Value::Number(value)) => value.to_string(),
         Some(_) => String::new(),
     }
+}
+
+/// 从版本 API 的单个发布/文件条目中递归提取「文件名 + SHA-256」摘要。
+///
+/// 兼容常见格式：
+/// - GitHub Release：`assets[] = { name, digest: "sha256:..." }`
+/// - Go JSON：`files[] = { filename, sha256 }`
+/// - 其他 JSON：对象含 `sha256` / `checksum` 与 `name` / `filename` / `path`
+fn extract_digests(value: &Value) -> Vec<VersionDigest> {
+    let mut digests = Vec::new();
+    collect_digests(value, &mut digests);
+    digests
+}
+
+fn collect_digests(value: &Value, out: &mut Vec<VersionDigest>) {
+    match value {
+        Value::Object(map) => {
+            let file_name = ["filename", "fileName", "name", "file", "path", "url"]
+                .iter()
+                .find_map(|key| map.get(*key).and_then(Value::as_str))
+                .map(file_name_of)
+                .filter(|name| !name.is_empty());
+            if let Some(file_name) = file_name {
+                let raw = ["sha256", "sha256sum", "sha256Sum", "checksum", "digest"]
+                    .iter()
+                    .find_map(|key| map.get(*key).and_then(Value::as_str));
+                if let Some(hash) = raw.and_then(normalize_sha256) {
+                    push_digest(
+                        out,
+                        VersionDigest {
+                            file_name,
+                            sha256: hash,
+                        },
+                    );
+                }
+            }
+            for child in map.values() {
+                collect_digests(child, out);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                collect_digests(item, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn push_digest(out: &mut Vec<VersionDigest>, digest: VersionDigest) {
+    if digest.sha256.is_empty() || digest.file_name.is_empty() {
+        return;
+    }
+    if !out.iter().any(|item| {
+        item.file_name.eq_ignore_ascii_case(&digest.file_name) && item.sha256 == digest.sha256
+    }) {
+        out.push(digest);
+    }
+}
+
+fn normalize_sha256(raw: &str) -> Option<String> {
+    let value = raw.trim();
+    let value = value
+        .strip_prefix("sha256:")
+        .or_else(|| value.strip_prefix("SHA256:"))
+        .unwrap_or(value)
+        .trim();
+    hash::is_sha256(value).then(|| value.to_lowercase())
+}
+
+fn file_name_of(raw: &str) -> String {
+    let trimmed = raw.trim().split(['?', '#']).next().unwrap_or_default();
+    trimmed
+        .rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .to_string()
 }
 
 fn select_item<'a>(items: &[&'a Value], source: &VersionSource) -> Option<&'a Value> {
@@ -1491,5 +1627,50 @@ mod tests {
             versions(&entries),
             vec!["10.0.101", "10.0.100", "9.0.300", "8.0.410"]
         );
+    }
+
+    #[test]
+    fn extracts_digests_from_github_release_go_json_and_php_metadata() {
+        let hash = "4d3d2f2e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e";
+        let github = serde_json::json!({
+            "tag_name": "v1.0.0",
+            "assets": [
+                {"name": "demo-win64.zip", "digest": format!("sha256:{hash}")},
+                {"name": "demo-linux.tar.gz", "digest": null}
+            ]
+        });
+        let go = serde_json::json!({
+            "version": "go1.27.4",
+            "files": [
+                {"filename": "go1.27.4.windows-amd64.zip", "sha256": hash},
+                {"filename": "go1.27.4.windows-amd64.msi", "sha256": hash}
+            ]
+        });
+        let php = serde_json::json!({
+            "version": "8.5.13",
+            "ts-vs17-x64.zip": {
+                "path": "php-8.5.13-Win32-vs17-x64.zip",
+                "sha256": hash
+            }
+        });
+
+        assert_eq!(
+            digest_for(&extract_digests(&github), "demo-win64.zip").as_deref(),
+            Some(hash)
+        );
+        assert_eq!(
+            digest_for(&extract_digests(&github), "demo-linux.tar.gz"),
+            None
+        );
+        assert_eq!(
+            digest_for(&extract_digests(&go), "go1.27.4.windows-amd64.zip").as_deref(),
+            Some(hash)
+        );
+        assert_eq!(
+            digest_for(&extract_digests(&php), "php-8.5.13-Win32-vs17-x64.zip").as_deref(),
+            Some(hash)
+        );
+        // 非摘要值不应被误识别。
+        assert!(extract_digests(&serde_json::json!({"name": "x.zip", "sha256": "abc"})).is_empty());
     }
 }

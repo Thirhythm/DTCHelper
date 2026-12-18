@@ -1,0 +1,105 @@
+//! 流程运行前的交互变量输入对话框。
+
+import { Button, LineEdit, ScrollView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+import { PrimaryButton } from "widgets.slint";
+
+export component FlowInputDialog inherits Rectangle {
+    in property <string> title: "";
+    in property <[string]> labels: [];
+    in property <[string]> values: [];
+    in property <[string]> placeholders: [];
+    in property <string> notice: "";
+
+    callback value-edited(int, string);
+    callback confirm();
+    callback cancel();
+
+    background: #00000055;
+
+    VerticalLayout {
+        alignment: center;
+        HorizontalLayout {
+            alignment: center;
+            Rectangle {
+                width: 560px;
+                height: 420px;
+                background: Theme.surface-color;
+                border-width: 1px;
+                border-color: Theme.border-color;
+                border-radius: 10px;
+
+                VerticalLayout {
+                    padding: 18px;
+                    spacing: 10px;
+
+                    Text {
+                        text: root.title;
+                        color: Theme.text-color;
+                        font-size: 16px;
+                        font-weight: 600;
+                        wrap: word-wrap;
+                        vertical-stretch: 0;
+                    }
+                    Text {
+                        text: "该流程需要在运行前填写以下变量：";
+                        color: Theme.muted-color;
+                        font-size: 12px;
+                        vertical-stretch: 0;
+                    }
+
+                    ScrollView {
+                        content-height: form.preferred-height;
+                        form := VerticalLayout {
+                            width: parent.width;
+                            spacing: 8px;
+                            for label[index] in root.labels : VerticalLayout {
+                                spacing: 2px;
+                                padding-bottom: 4px;
+                                Text {
+                                    text: label;
+                                    color: Theme.text-color;
+                                    font-size: 13px;
+                                    vertical-stretch: 0;
+                                }
+                                LineEdit {
+                                    text: root.values[index];
+                                    placeholder-text: root.placeholders.length > index ? root.placeholders[index] : "";
+                                    edited(value) => {
+                                        root.value-edited(index, value);
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if root.notice != "" : Text {
+                        text: root.notice;
+                        color: Theme.warning-color;
+                        font-size: 12px;
+                        wrap: word-wrap;
+                        vertical-stretch: 0;
+                    }
+
+                    HorizontalLayout {
+                        spacing: 8px;
+                        vertical-stretch: 0;
+                        Rectangle { }
+                        Button {
+                            text: "取消";
+                            clicked => {
+                                root.cancel();
+                            }
+                        }
+                        PrimaryButton {
+                            text: "下一步";
+                            clicked => {
+                                root.confirm();
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

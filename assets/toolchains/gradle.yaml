@@ -38,6 +38,8 @@ artifacts:
   user:
     fileName: 'gradle-{{version}}-bin.zip'
     url: '{{mirror}}/gradle-{{version}}-bin.zip'
+    checksums:
+      url: '{{mirror}}/gradle-{{version}}-bin.zip.sha256'
 
 install:
   user:

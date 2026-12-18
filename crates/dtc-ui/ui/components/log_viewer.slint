@@ -1,0 +1,97 @@
+//! 应用内日志查看器：显示最近日志并提供一键打包反馈。
+
+import { Button, ListView } from "std-widgets.slint";
+import { Theme } from "../theme.slint";
+
+export component LogViewer inherits Rectangle {
+    in property <[string]> lines: [];
+    in property <string> notice: "";
+
+    callback close();
+    callback refresh();
+    callback pack-feedback();
+
+    Rectangle {
+        width: parent.width;
+        height: parent.height;
+        background: #00000055;
+
+        VerticalLayout {
+            alignment: center;
+            HorizontalLayout {
+                alignment: center;
+                Rectangle {
+                    width: 880px;
+                    height: 580px;
+                    background: Theme.surface-color;
+                    border-width: 1px;
+                    border-color: Theme.border-color;
+                    border-radius: 10px;
+
+                    VerticalLayout {
+                        padding: 16px;
+                        spacing: 10px;
+
+                        HorizontalLayout {
+                            spacing: 8px;
+                            Text {
+                                text: "应用日志";
+                                color: Theme.text-color;
+                                font-size: 15px;
+                                font-weight: 600;
+                                vertical-alignment: center;
+                            }
+                            Rectangle { }
+                            Button {
+                                text: "刷新";
+                                clicked => {
+                                    root.refresh();
+                                }
+                            }
+                            Button {
+                                text: "打包反馈";
+                                clicked => {
+                                    root.pack-feedback();
+                                }
+                            }
+                            Button {
+                                text: "关闭";
+                                clicked => {
+                                    root.close();
+                                }
+                            }
+                        }
+
+                        Rectangle { height: 1px; background: Theme.border-color; }
+
+                        if root.lines.length == 0 : Text {
+                            text: "暂无日志";
+                            color: Theme.muted-color;
+                            horizontal-alignment: center;
+                            vertical-alignment: center;
+                        }
+
+                        ListView {
+                            for line in root.lines: Text {
+                                text: line;
+                                color: Theme.text-color;
+                                font-size: 12px;
+                                overflow: elide;
+                                height: 20px;
+                                vertical-alignment: center;
+                            }
+                        }
+
+                        if root.notice != "" : Text {
+                            text: root.notice;
+                            color: Theme.muted-color;
+                            font-size: 12px;
+                            wrap: word-wrap;
+                            vertical-stretch: 0;
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

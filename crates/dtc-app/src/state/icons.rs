@@ -1,4 +1,4 @@
-﻿//! 工具品牌图标：磁盘缓存读取与按需后台下载。
+//! 工具品牌图标：磁盘缓存读取与按需后台下载。
 
 use super::*;
 
@@ -146,6 +146,7 @@ mod tests {
             selected_flow: None,
             pending_flow_delete: None,
             pending_flow_run: None,
+            pending_flow_input: None,
             pending_flow_import: None,
             flow_notice: String::new(),
             flows_expanded: false,
@@ -163,6 +164,9 @@ mod tests {
             health_summary: String::new(),
             health_notice: String::new(),
             health_running: false,
+            logs_visible: false,
+            log_lines: Vec::new(),
+            logs_notice: String::new(),
         }
     }
 

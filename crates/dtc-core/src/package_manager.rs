@@ -2,7 +2,7 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::models::ManagerKind;
+use crate::models::{InstallActionConfig, ManagerKind};
 use crate::win::path_utils;
 use crate::win::paths::DataPaths;
 
@@ -66,6 +66,86 @@ pub fn missing_hint(kind: ManagerKind) -> &'static str {
     }
 }
 
+/// 可由安装对话框切换到的其他包管理器（当前支持 npm↔pnpm、uv↔pipx 的等价命令）。
+pub fn alternative_managers(kind: ManagerKind) -> &'static [ManagerKind] {
+    match kind {
+        ManagerKind::Npm => &[ManagerKind::Pnpm],
+        ManagerKind::Pnpm => &[ManagerKind::Npm],
+        ManagerKind::Uv => &[ManagerKind::Pipx],
+        ManagerKind::Pipx => &[ManagerKind::Uv],
+        _ => &[],
+    }
+}
+
+/// 安装对话框中可供选择的包管理器：默认管理器在首位，其后是可选替代。
+pub fn manager_choices(base: ManagerKind) -> Vec<ManagerKind> {
+    let mut choices = vec![base];
+    choices.extend_from_slice(alternative_managers(base));
+    choices
+}
+
+/// 把 YAML 中默认包管理器动作适配为目标管理器；不支持的组合返回 None。
+pub fn adapt_action(
+    action: &InstallActionConfig,
+    kind: ManagerKind,
+) -> Option<InstallActionConfig> {
+    let base = action.manager_kind()?;
+    if base == kind {
+        return Some(action.clone());
+    }
+    if !alternative_managers(base).contains(&kind) {
+        return None;
+    }
+    let mut next = action.clone();
+    next.manager = Some(kind.as_str().to_string());
+    match (base, kind) {
+        (ManagerKind::Npm, ManagerKind::Pnpm) => {
+            for argument in &mut next.args {
+                if argument.eq_ignore_ascii_case("install") || argument.eq_ignore_ascii_case("i") {
+                    *argument = "add".to_string();
+                    break;
+                }
+            }
+            next.path = Some(r"%LOCALAPPDATA%\pnpm".to_string());
+        }
+        (ManagerKind::Pnpm, ManagerKind::Npm) => {
+            for argument in &mut next.args {
+                if argument.eq_ignore_ascii_case("add") {
+                    *argument = "install".to_string();
+                    break;
+                }
+            }
+            next.path = Some(r"%APPDATA%\npm".to_string());
+        }
+        (ManagerKind::Uv, ManagerKind::Pipx) => {
+            if next
+                .args
+                .first()
+                .is_some_and(|argument| argument.eq_ignore_ascii_case("tool"))
+                && next
+                    .args
+                    .get(1)
+                    .is_some_and(|argument| argument.eq_ignore_ascii_case("install"))
+            {
+                next.args.remove(0);
+            }
+            next.path = Some(r"%USERPROFILE%\.local\bin".to_string());
+        }
+        (ManagerKind::Pipx, ManagerKind::Uv) => {
+            if next
+                .args
+                .first()
+                .is_some_and(|argument| argument.eq_ignore_ascii_case("install"))
+            {
+                next.args.insert(0, "tool".to_string());
+            }
+            next.path = Some(r"%USERPROFILE%\.local\bin".to_string());
+        }
+        _ => return None,
+    }
+    Some(next)
+}
+
 /// 包管理器命令候选：PATH 优先，其次本应用安装的 Node 目录与常见位置。
 pub fn command_candidates(kind: ManagerKind) -> Vec<String> {
     let mut candidates: Vec<String> = Vec::new();
@@ -125,6 +205,133 @@ pub fn manager_for_path(executable_path: &str) -> Option<ManagerKind> {
         return Some(ManagerKind::Rustup);
     }
     None
+}
+
+/// 从安装参数推断包管理器卸载参数（`uninstall.args` 缺失时的回退清理）。
+///
+/// 例如 `npm install -g @scope/pkg@1.2.3 --registry=...` → `uninstall -g @scope/pkg`。
+pub fn derive_uninstall_args(kind: ManagerKind, install_args: &[String]) -> Vec<String> {
+    let Some(reference) = package_reference(kind, install_args) else {
+        return Vec::new();
+    };
+    match kind {
+        ManagerKind::Rustup => Vec::new(),
+        ManagerKind::Npm => vec!["uninstall".into(), "-g".into(), reference],
+        ManagerKind::Pnpm => vec!["remove".into(), "-g".into(), reference],
+        ManagerKind::Uv => vec!["tool".into(), "uninstall".into(), reference],
+        ManagerKind::Pipx => vec!["uninstall".into(), reference],
+        ManagerKind::Winget => vec![
+            "uninstall".into(),
+            "--id".into(),
+            reference,
+            "--silent".into(),
+            "--accept-source-agreements".into(),
+        ],
+        ManagerKind::Scoop => vec!["uninstall".into(), reference],
+    }
+}
+
+fn package_reference(kind: ManagerKind, args: &[String]) -> Option<String> {
+    // 先找显式指定包 id 的选项。
+    let value_flags = match kind {
+        ManagerKind::Winget => ["--id", "-i"].as_slice(),
+        _ => [].as_slice(),
+    };
+    for (index, arg) in args.iter().enumerate() {
+        for flag in value_flags {
+            if arg.eq_ignore_ascii_case(flag) {
+                if let Some(value) = args.get(index + 1) {
+                    return normalize_package(kind, value);
+                }
+            } else if let Some(value) = arg
+                .strip_prefix(&format!("{flag}="))
+                .or_else(|| arg.strip_prefix(&format!("{flag} ")))
+            {
+                return normalize_package(kind, value);
+            }
+        }
+    }
+
+    let mut index = 0;
+    // 跳过命令词。
+    while index < args.len() {
+        let lower = args[index].trim().to_lowercase();
+        if lower.starts_with('-') {
+            break;
+        }
+        index += 1;
+        if lower == "tool" {
+            continue;
+        }
+        if matches!(
+            lower.as_str(),
+            "install" | "add" | "i" | "global" | "upgrade"
+        ) {
+            break;
+        }
+        break;
+    }
+    let skip_value_flags = [
+        "--registry",
+        "--path",
+        "--prefix",
+        "--location",
+        "--source",
+        "--version",
+        "--channel",
+        "--accept-package-agreements",
+    ];
+    let mut positional: Vec<&str> = Vec::new();
+    let mut skip_next = false;
+    for arg in args.iter().skip(index) {
+        if skip_next {
+            skip_next = false;
+            continue;
+        }
+        let trimmed = arg.trim();
+        if trimmed.starts_with('-') {
+            if skip_value_flags
+                .iter()
+                .any(|flag| trimmed.eq_ignore_ascii_case(flag))
+            {
+                skip_next = true;
+            }
+            continue;
+        }
+        positional.push(trimmed);
+    }
+    positional
+        .into_iter()
+        .find_map(|value| normalize_package(kind, value))
+}
+
+fn normalize_package(kind: ManagerKind, raw: &str) -> Option<String> {
+    let value = raw.trim();
+    if value.is_empty() || value.starts_with('-') {
+        return None;
+    }
+    let normalized = match kind {
+        ManagerKind::Npm | ManagerKind::Pnpm => {
+            if let Some(rest) = value.strip_prefix('@') {
+                match rest.match_indices('@').next() {
+                    Some((index, _)) => format!("@{}", &rest[..index]),
+                    None => value.to_string(),
+                }
+            } else {
+                value.split('@').next().unwrap_or(value).to_string()
+            }
+        }
+        ManagerKind::Uv | ManagerKind::Pipx => {
+            let value = value.split('[').next().unwrap_or(value);
+            value
+                .split(['=', '<', '>', '~', '!'])
+                .next()
+                .unwrap_or(value)
+                .to_string()
+        }
+        ManagerKind::Winget | ManagerKind::Scoop | ManagerKind::Rustup => value.to_string(),
+    };
+    (!normalized.is_empty()).then_some(normalized)
 }
 
 fn managed_node_dirs() -> Vec<PathBuf> {
@@ -189,5 +396,113 @@ mod tests {
         // 共享目录不猜测。
         assert_eq!(manager_for_path(r"C:\Users\me\.local\bin\ruff.exe"), None);
         assert_eq!(manager_for_path(r"C:\Tools\custom\app.exe"), None);
+    }
+
+    #[test]
+    fn derives_uninstall_args_for_supported_package_managers() {
+        let args = |items: &[&str]| {
+            items
+                .iter()
+                .map(|item| item.to_string())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            derive_uninstall_args(
+                ManagerKind::Npm,
+                &args(&[
+                    "install",
+                    "-g",
+                    "@scope/demo@1.2.3",
+                    "--registry=https://example.com"
+                ])
+            ),
+            args(&["uninstall", "-g", "@scope/demo"])
+        );
+        assert_eq!(
+            derive_uninstall_args(ManagerKind::Pnpm, &args(&["add", "-g", "demo@2.0.0"])),
+            args(&["remove", "-g", "demo"])
+        );
+        assert_eq!(
+            derive_uninstall_args(ManagerKind::Uv, &args(&["tool", "install", "ruff==0.9.0"])),
+            args(&["tool", "uninstall", "ruff"])
+        );
+        assert_eq!(
+            derive_uninstall_args(ManagerKind::Pipx, &args(&["install", "black"])),
+            args(&["uninstall", "black"])
+        );
+        assert_eq!(
+            derive_uninstall_args(
+                ManagerKind::Winget,
+                &args(&["install", "--id", "Git.Git", "-e"])
+            ),
+            args(&[
+                "uninstall",
+                "--id",
+                "Git.Git",
+                "--silent",
+                "--accept-source-agreements"
+            ])
+        );
+        assert_eq!(
+            derive_uninstall_args(ManagerKind::Scoop, &args(&["install", "git"])),
+            args(&["uninstall", "git"])
+        );
+        assert!(derive_uninstall_args(ManagerKind::Rustup, &args(&["-y"])).is_empty());
+        assert!(derive_uninstall_args(ManagerKind::Npm, &args(&["install", "-g"])).is_empty());
+    }
+
+    #[test]
+    fn adapts_npm_to_pnpm_and_uv_to_pipx() {
+        let npm = InstallActionConfig {
+            mode: crate::models::InstallMode::Manager,
+            manager: Some("npm".to_string()),
+            executable: None,
+            args: vec![
+                "install".to_string(),
+                "-g".to_string(),
+                "@scope/demo@1.0.0".to_string(),
+                "--registry=https://example.com".to_string(),
+            ],
+            env: Vec::new(),
+            config_file: None,
+            path: Some(r"%APPDATA%\npm".to_string()),
+            base_dir: None,
+            backup: false,
+            backup_dir: None,
+        };
+        let pnpm = adapt_action(&npm, ManagerKind::Pnpm).expect("npm 应可切换为 pnpm");
+        assert_eq!(pnpm.manager.as_deref(), Some("pnpm"));
+        assert_eq!(pnpm.args[0], "add");
+        assert_eq!(pnpm.path.as_deref(), Some(r"%LOCALAPPDATA%\pnpm"));
+        assert_eq!(
+            derive_uninstall_args(ManagerKind::Pnpm, &pnpm.args),
+            vec!["remove", "-g", "@scope/demo"]
+        );
+        assert!(adapt_action(&npm, ManagerKind::Uv).is_none());
+
+        let uv = InstallActionConfig {
+            manager: Some("uv".to_string()),
+            args: vec![
+                "tool".to_string(),
+                "install".to_string(),
+                "ruff".to_string(),
+            ],
+            ..npm.clone()
+        };
+        let pipx = adapt_action(&uv, ManagerKind::Pipx).expect("uv 应可切换为 pipx");
+        assert_eq!(pipx.args, vec!["install".to_string(), "ruff".to_string()]);
+        let back = adapt_action(&pipx, ManagerKind::Uv).expect("pipx 应可切换为 uv");
+        assert_eq!(
+            back.args,
+            vec![
+                "tool".to_string(),
+                "install".to_string(),
+                "ruff".to_string()
+            ]
+        );
+        assert_eq!(
+            manager_choices(ManagerKind::Npm),
+            vec![ManagerKind::Npm, ManagerKind::Pnpm]
+        );
     }
 }

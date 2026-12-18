@@ -175,7 +175,13 @@ impl App {
                     mirror_urls,
                     has_mirror_choice: tool.has_mirror_choice(),
                     mirror_index,
+                    manager_index: 0,
                     custom_url: String::new(),
+                    custom_version_source: inner
+                        .settings
+                        .custom_version_source(tool_id)
+                        .unwrap_or_default()
+                        .to_string(),
                     custom_error: String::new(),
                     custom_probe: String::new(),
                     custom_probe_error: false,
@@ -273,6 +279,31 @@ impl App {
             self.dispatch(AppEvent::DialogChanged);
         }
         self.probe_custom_mirror(Duration::ZERO);
+    }
+
+    /// 安装对话框选择包管理器（默认 npm / pnpm / uv / pipx 等可选）。
+    pub(super) fn select_dialog_manager(&self, label: &str) {
+        if let Ok(mut inner) = self.inner.lock() {
+            let (tool_id, scope_index) = match inner.pending.as_ref() {
+                Some(pending) => (pending.tool_id.clone(), pending.scope_index),
+                None => return,
+            };
+            let Some(tool) = inner.registry.by_id(&tool_id).cloned() else {
+                return;
+            };
+            let scope = inner
+                .pending
+                .as_ref()
+                .and_then(|pending| pending.scopes.get(scope_index).copied())
+                .unwrap_or(InstallScope::User);
+            let labels = dialog_manager_labels(&dialog_manager_choices(&tool, scope));
+            if let Some(index) = labels.iter().position(|item| item == label) {
+                if let Some(pending) = inner.pending.as_mut() {
+                    pending.manager_index = index;
+                }
+            }
+        }
+        self.dispatch(AppEvent::DialogChanged);
     }
 
     /// 异步探测自定义镜像地址是否可达；`delay` 用于输入防抖。
@@ -534,6 +565,40 @@ pub(super) fn method_label(tool: &ToolDefinition, scope: InstallScope) -> String
     } else {
         base.to_string()
     }
+}
+
+/// 指定范围内可由安装对话框切换的包管理器列表（默认管理器在首位）。
+pub(super) fn dialog_manager_choices(
+    tool: &ToolDefinition,
+    scope: InstallScope,
+) -> Vec<ManagerKind> {
+    let Some(action) = tool.install_for(scope) else {
+        return Vec::new();
+    };
+    if action.mode != InstallMode::Manager {
+        return Vec::new();
+    }
+    let Some(base) = action.manager_kind() else {
+        return Vec::new();
+    };
+    if !base.is_package_manager() {
+        return Vec::new();
+    }
+    dtc_core::package_manager::manager_choices(base)
+}
+
+pub(super) fn dialog_manager_labels(choices: &[ManagerKind]) -> Vec<String> {
+    choices
+        .iter()
+        .enumerate()
+        .map(|(index, kind)| {
+            if index == 0 {
+                format!("{}（默认）", kind.as_str())
+            } else {
+                format!("{}（可选）", kind.as_str())
+            }
+        })
+        .collect()
 }
 
 pub(super) fn is_valid_http_url(url: &str) -> bool {

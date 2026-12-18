@@ -66,6 +66,8 @@ pub enum FlowCondition {
     All(Vec<FlowCondition>),
     /// 任一子条件成立（`any`，逻辑或）。
     Any(Vec<FlowCondition>),
+    /// 子条件取反（`not`，逻辑非）。
+    Not(Box<FlowCondition>),
 }
 
 impl FlowCondition {
@@ -91,6 +93,7 @@ impl FlowCondition {
             ),
             Self::All(items) => format!("（{}）", join_labels(items, " 且 ", variables)),
             Self::Any(items) => format!("（{}）", join_labels(items, " 或 ", variables)),
+            Self::Not(item) => format!("非{}", item.resolved_label(variables)),
         }
     }
 }
@@ -109,6 +112,9 @@ const MAX_CONDITION_DEPTH: usize = 4;
 /// 解析单个条件节点（叶子条件或 `all` / `any` 组合）。
 fn parse_condition(value: &Value) -> Option<FlowCondition> {
     let map = as_map(Some(value))?;
+    if let Some(child) = map.get("not") {
+        return parse_condition(child).map(|condition| FlowCondition::Not(Box::new(condition)));
+    }
     if let Some(children) = map.get("all") {
         return Some(FlowCondition::All(parse_condition_list(children)?));
     }
@@ -273,10 +279,22 @@ pub struct FlowConfig {
     pub name: String,
     pub description: Option<String>,
     pub variables: Vec<(String, String)>,
+    /// 运行时需要用户交互输入的变量定义。
+    pub inputs: Vec<FlowInput>,
     pub steps: Vec<FlowStep>,
     pub file_path: Option<PathBuf>,
     pub builtin: bool,
     pub issues: Vec<FlowIssue>,
+}
+
+/// 需要用户运行时输入的流程变量。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlowInput {
+    pub name: String,
+    pub label: String,
+    pub default_value: String,
+    pub placeholder: String,
+    pub required: bool,
 }
 
 impl FlowConfig {
@@ -330,6 +348,22 @@ fn path_text(path: PathBuf) -> String {
     path.display().to_string()
 }
 
+/// 流程的初始变量：内置变量 → 静态 `variables` → 交互输入默认值 → 运行时覆盖。
+pub fn initial_variables(
+    flow: &FlowConfig,
+    overrides: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut variables = builtin_variables();
+    variables.extend(flow.variables.clone());
+    variables.extend(
+        flow.inputs
+            .iter()
+            .map(|input| (input.name.clone(), input.default_value.clone())),
+    );
+    variables.extend(overrides.iter().cloned());
+    variables
+}
+
 /// 将 YAML 文本解析为流程配置（宽松解析，校验单独执行）。
 pub fn parse(content: &str, id: &str, file_path: Option<&Path>, builtin: bool) -> FlowConfig {
     let raw: Value = match serde_norway::from_str(content) {
@@ -340,6 +374,7 @@ pub fn parse(content: &str, id: &str, file_path: Option<&Path>, builtin: bool) -
                 name: "YAML 解析失败".to_string(),
                 description: None,
                 variables: Vec::new(),
+                inputs: Vec::new(),
                 steps: Vec::new(),
                 file_path: file_path.map(Path::to_path_buf),
                 builtin,
@@ -354,6 +389,7 @@ pub fn parse(content: &str, id: &str, file_path: Option<&Path>, builtin: bool) -
             name: "格式错误".to_string(),
             description: None,
             variables: Vec::new(),
+            inputs: Vec::new(),
             steps: Vec::new(),
             file_path: file_path.map(Path::to_path_buf),
             builtin,
@@ -378,6 +414,32 @@ pub fn parse(content: &str, id: &str, file_path: Option<&Path>, builtin: bool) -
                 text(Some(value)).unwrap_or_else(|| yaml_text(value)),
             ));
         }
+    }
+
+    let mut inputs: Vec<FlowInput> = Vec::new();
+    for raw_input in as_list(map.get("inputs")) {
+        let Some(item) = as_map(Some(raw_input)) else {
+            inputs.push(FlowInput {
+                name: String::new(),
+                label: "输入项格式错误".to_string(),
+                default_value: String::new(),
+                placeholder: String::new(),
+                required: false,
+            });
+            continue;
+        };
+        let name = item.text_non_empty("name").unwrap_or_default();
+        let label = item
+            .text("label")
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or_else(|| name.clone());
+        inputs.push(FlowInput {
+            name,
+            label,
+            default_value: text(item.get("default")).unwrap_or_default(),
+            placeholder: text(item.get("placeholder")).unwrap_or_default(),
+            required: bool_value(item.get("required")).unwrap_or(false),
+        });
     }
 
     let mut steps: Vec<FlowStep> = Vec::new();
@@ -408,6 +470,7 @@ pub fn parse(content: &str, id: &str, file_path: Option<&Path>, builtin: bool) -
         name,
         description,
         variables,
+        inputs,
         steps,
         file_path: file_path.map(Path::to_path_buf),
         builtin,
@@ -495,6 +558,27 @@ pub fn validate(config: &FlowConfig, raw: Option<&Map>) -> Vec<FlowIssue> {
     let mut values: Vec<(String, String)> = builtin;
     values.extend(config.variables.clone());
 
+    let mut input_names: Vec<String> = Vec::new();
+    for input in &config.inputs {
+        if !is_valid_variable_name(&input.name) {
+            issues.push(FlowIssue::error(format!(
+                "输入变量名不合法：{}（仅支持字母、数字、下划线，且不能以数字开头）",
+                input.name
+            )));
+            continue;
+        }
+        if input_names.iter().any(|name| name == &input.name) {
+            issues.push(FlowIssue::error(format!(
+                "输入变量重复定义：{}",
+                input.name
+            )));
+            continue;
+        }
+        input_names.push(input.name.clone());
+        known.push(input.name.clone());
+        values.push((input.name.clone(), input.default_value.clone()));
+    }
+
     let mut reported: Vec<String> = Vec::new();
 
     for (key, value) in &config.variables {
@@ -504,6 +588,15 @@ pub fn validate(config: &FlowConfig, raw: Option<&Map>) -> Vec<FlowIssue> {
             )));
         }
         check_variables(value, None, &known, &mut reported, &mut issues);
+    }
+    for input in &config.inputs {
+        check_variables(
+            &input.default_value,
+            None,
+            &known,
+            &mut reported,
+            &mut issues,
+        );
     }
 
     for (index, step) in config.steps.iter().enumerate() {
@@ -716,8 +809,9 @@ fn validate_condition(
     let has_variable = condition.text_non_empty("variable").is_some();
     let has_all = condition.contains("all");
     let has_any = condition.contains("any");
+    let has_not = condition.contains("not");
     let leaf = has_path || has_variable;
-    let group = has_all || has_any;
+    let group = has_all || has_any || has_not;
 
     if has_path && has_variable {
         issues.push(FlowIssue::at(
@@ -726,8 +820,9 @@ fn validate_condition(
         ));
     }
     if leaf && group {
+        let combinations = if has_not { "not" } else { "all / any" };
         issues.push(FlowIssue::at(
-            format!("步骤「{step_name}」的 when 不能与 all / any 组合同时使用"),
+            format!("步骤「{step_name}」的 when 不能与 {combinations} 组合同时使用"),
             step_index,
         ));
     }
@@ -737,9 +832,15 @@ fn validate_condition(
             step_index,
         ));
     }
+    if has_not && (has_all || has_any) {
+        issues.push(FlowIssue::at(
+            format!("步骤「{step_name}」的 when 不能同时使用 not 与 all / any"),
+            step_index,
+        ));
+    }
     if !leaf && !group {
         issues.push(FlowIssue::at(
-            format!("步骤「{step_name}」的 when 需要 path 或 variable（或 all / any 组合）"),
+            format!("步骤「{step_name}」的 when 需要 path 或 variable（或 all / any / not 组合）"),
             step_index,
         ));
     }
@@ -798,6 +899,18 @@ fn validate_condition(
                     step_index,
                 )),
             }
+        }
+    }
+
+    if let Some(value) = condition.get("not") {
+        match as_map(Some(value)) {
+            Some(child) => {
+                validate_condition(&child, step_name, step_index, known, depth + 1, issues)
+            }
+            None => issues.push(FlowIssue::at(
+                format!("步骤「{step_name}」的 when.not 必须是键值映射"),
+                step_index,
+            )),
         }
     }
 }
@@ -965,6 +1078,11 @@ impl FlowPlan {
 
 /// 生成流程 dry-run 预览：不下载、不执行命令、不修改系统。
 pub fn plan(flow: &FlowConfig) -> FlowPlan {
+    plan_with_variables(flow, &[])
+}
+
+/// 带交互输入值的流程预览。
+pub fn plan_with_variables(flow: &FlowConfig, overrides: &[(String, String)]) -> FlowPlan {
     if flow.has_errors() {
         return FlowPlan {
             error: Some(format!("流程校验失败：{}", flow.error_text())),
@@ -972,8 +1090,7 @@ pub fn plan(flow: &FlowConfig) -> FlowPlan {
         };
     }
 
-    let mut variables = builtin_variables();
-    variables.extend(flow.variables.clone());
+    let variables = initial_variables(flow, overrides);
 
     let mut result = FlowPlan::default();
     for (index, step) in flow.steps.iter().enumerate() {
@@ -1098,6 +1215,7 @@ fn evaluate_condition(
             }
             Ok(false)
         }
+        FlowCondition::Not(item) => Ok(!evaluate_condition(item, variables)?),
     }
 }
 
@@ -1226,6 +1344,7 @@ pub fn load_flows(directory: &Path) -> Vec<FlowConfig> {
                 name,
                 description: None,
                 variables: Vec::new(),
+                inputs: Vec::new(),
                 steps: Vec::new(),
                 file_path: Some(path),
                 builtin: false,
@@ -1335,6 +1454,16 @@ impl<'a> FlowEngine<'a> {
     }
 
     pub async fn run(&self, flow: &FlowConfig, context: &TaskContext) -> Result<(), TaskError> {
+        self.run_with_variables(flow, context, &[]).await
+    }
+
+    /// 带交互输入值的流程执行。
+    pub async fn run_with_variables(
+        &self,
+        flow: &FlowConfig,
+        context: &TaskContext,
+        overrides: &[(String, String)],
+    ) -> Result<(), TaskError> {
         if flow.has_errors() {
             return Err(TaskError::failed(format!(
                 "流程校验失败：{}",
@@ -1342,8 +1471,7 @@ impl<'a> FlowEngine<'a> {
             )));
         }
 
-        let mut variables = builtin_variables();
-        variables.extend(flow.variables.clone());
+        let variables = initial_variables(flow, overrides);
         let runtime_environment = env::build_environment(&self.managed_bin_dirs());
 
         context.log(format!(

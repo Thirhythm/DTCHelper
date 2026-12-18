@@ -1,4 +1,4 @@
-﻿//! 设置页：工具链配置、下载缓存与本地目录入口。
+//! 设置页：工具链配置、下载缓存与本地目录入口。
 
 import { Button, CheckBox, LineEdit, ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
@@ -60,6 +60,8 @@ export component SettingsPage inherits Rectangle {
     in property <bool> auto-clear-cache;
     in-out property <string> mirror-order: "";
     in property <string> mirror-stats: "";
+    in-out property <string> download-retries: "3";
+    in-out property <string> download-retry-delay: "600";
     in property <string> cache-text;
     in property <string> root-path;
     in property <string> config-path;
@@ -67,6 +69,7 @@ export component SettingsPage inherits Rectangle {
     in property <string> downloads-path;
     in property <string> logs-path;
     in property <string> toolchains-path;
+    in property <string> logs-notice: "";
     in property <[HealthRow]> health-rows: [];
     in property <string> health-summary: "";
     in property <string> health-notice: "";
@@ -76,9 +79,12 @@ export component SettingsPage inherits Rectangle {
     callback clear-cache();
     callback set-auto-clear(bool);
     callback set-mirror-order(string);
+    callback set-download-retry(string, string);
     callback open-path(string);
     callback health-check();
     callback health-fix(int);
+    callback open-logs();
+    callback pack-feedback();
 
                 ScrollView {
                     width: parent.width;
@@ -151,6 +157,53 @@ export component SettingsPage inherits Rectangle {
                                 toggled => {
                                     root.set-auto-clear(auto-check.checked);
                                 }
+                            }
+                        }
+
+                        Section {
+                            vertical-stretch: 0;
+                            title: "下载重试";
+
+                            HorizontalLayout {
+                                height: 32px;
+                                vertical-stretch: 0;
+                                spacing: 8px;
+
+                                Text {
+                                    text: "最大重试次数";
+                                    color: Theme.muted-color;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                LineEdit {
+                                    width: 72px;
+                                    text <=> root.download-retries;
+                                    placeholder-text: "3";
+                                }
+                                Text {
+                                    text: "基础退避（毫秒）";
+                                    color: Theme.muted-color;
+                                    font-size: 12px;
+                                    vertical-alignment: center;
+                                }
+                                LineEdit {
+                                    width: 96px;
+                                    text <=> root.download-retry-delay;
+                                    placeholder-text: "600";
+                                }
+                                Rectangle { }
+                                Button {
+                                    text: "保存";
+                                    clicked => {
+                                        root.set-download-retry(root.download-retries, root.download-retry-delay);
+                                    }
+                                }
+                            }
+                            Text {
+                                text: "退避时间按 1×、2×、4×、8× 递增；重试次数范围 0–10，基础退避 100–10000 毫秒。";
+                                color: Theme.muted-color;
+                                font-size: 12px;
+                                wrap: word-wrap;
                             }
                         }
 
@@ -289,6 +342,37 @@ export component SettingsPage inherits Rectangle {
                                 open() => {
                                     root.open-path(root.toolchains-path);
                                 }
+                            }
+                        }
+
+                        Section {
+                            vertical-stretch: 0;
+                            title: "日志与反馈";
+
+                            HorizontalLayout {
+                                height: 32px;
+                                vertical-stretch: 0;
+                                spacing: 8px;
+                                Button {
+                                    text: "查看日志";
+                                    clicked => {
+                                        root.open-logs();
+                                    }
+                                }
+                                Button {
+                                    text: "一键打包反馈";
+                                    clicked => {
+                                        root.pack-feedback();
+                                    }
+                                }
+                                Rectangle { }
+                            }
+
+                            if root.logs-notice != "" : Text {
+                                text: root.logs-notice;
+                                color: Theme.muted-color;
+                                font-size: 12px;
+                                wrap: word-wrap;
                             }
                         }
 

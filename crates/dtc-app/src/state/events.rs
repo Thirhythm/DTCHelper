@@ -23,7 +23,8 @@ impl Refresh {
     pub(super) const CUSTOM_PROBE: Self = Self(1 << 6);
     pub(super) const ISSUES: Self = Self(1 << 7);
     pub(super) const THEME: Self = Self(1 << 8);
-    pub(super) const FULL: Self = Self((1 << 9) - 1);
+    pub(super) const LOGS: Self = Self(1 << 9);
+    pub(super) const FULL: Self = Self((1 << 10) - 1);
 
     pub(super) const fn union(self, other: Self) -> Self {
         Self(self.0 | other.0)
@@ -89,6 +90,7 @@ pub(super) enum AppEvent {
         tool_id: String,
         scope: InstallScope,
         version: String,
+        manager: Option<ManagerKind>,
         info: ToolchainInfo,
     },
     /// 工具卸载完成：移除安装记录并更新检测结果。
@@ -120,18 +122,29 @@ pub(super) enum AppEvent {
     ClearCache,
     AutoClearChanged(bool),
     MirrorOrderChanged(Vec<String>),
+    RetrySettingsChanged {
+        retries: String,
+        delay_ms: String,
+    },
     SelectFlow(String),
     FlowNotice(String),
     FlowsChanged,
+    FlowInputChanged,
     HealthStarted,
+    OpenLogs,
+    CloseLogs,
+    RefreshLogs,
+    LogsNotice(String),
     DialogChanged,
     DialogClosed,
     DialogSelectScope(usize),
     DialogSelectVersion(String),
     DialogCustomUrlEdited(String),
+    DialogCustomVersionSourceEdited(String),
     DialogInstallConfirmed {
         scope: Option<InstallScope>,
         configure_sources: Option<bool>,
+        custom_version_source: Option<(String, String)>,
     },
     CustomProbeChanged,
     RowsChanged,
@@ -309,12 +322,16 @@ fn apply_event(inner: &Arc<Mutex<Inner>>, event: AppEvent) -> Refresh {
             tool_id,
             scope,
             version,
+            manager,
             info,
         } => {
             if let Ok(mut state) = inner.lock() {
-                state
-                    .settings
-                    .record_install(&tool_id, scope, Some(&version));
+                state.settings.record_install_with_manager(
+                    &tool_id,
+                    scope,
+                    Some(&version),
+                    manager.map(|kind| kind.as_str()),
+                );
                 let _ = state.settings.save(&DataPaths::settings_file());
                 match state
                     .infos
@@ -445,6 +462,14 @@ fn apply_event(inner: &Arc<Mutex<Inner>>, event: AppEvent) -> Refresh {
             }
             Refresh::SETTINGS.union(Refresh::ROWS)
         }
+        AppEvent::RetrySettingsChanged { retries, delay_ms } => {
+            let (retries, delay_ms) = parse_retry_settings(&retries, &delay_ms);
+            if let Ok(mut state) = inner.lock() {
+                state.settings.set_download_retry(retries, delay_ms);
+                let _ = state.settings.save(&DataPaths::settings_file());
+            }
+            Refresh::SETTINGS
+        }
         AppEvent::SelectFlow(id) => {
             if let Ok(mut state) = inner.lock() {
                 state.selected_flow = Some(id);
@@ -459,6 +484,7 @@ fn apply_event(inner: &Arc<Mutex<Inner>>, event: AppEvent) -> Refresh {
             Refresh::FLOWS
         }
         AppEvent::FlowsChanged => Refresh::FLOWS,
+        AppEvent::FlowInputChanged => Refresh::FLOWS,
         AppEvent::HealthStarted => {
             let Ok(mut state) = inner.lock() else {
                 return Refresh::NONE;
@@ -470,6 +496,32 @@ fn apply_event(inner: &Arc<Mutex<Inner>>, event: AppEvent) -> Refresh {
             state.health_notice.clear();
             Refresh::HEALTH
         }
+        AppEvent::OpenLogs => {
+            if let Ok(mut state) = inner.lock() {
+                state.logs_visible = true;
+                state.log_lines = dtc_core::logging::recent_lines(500);
+                state.logs_notice.clear();
+            }
+            Refresh::LOGS
+        }
+        AppEvent::CloseLogs => {
+            if let Ok(mut state) = inner.lock() {
+                state.logs_visible = false;
+            }
+            Refresh::LOGS
+        }
+        AppEvent::RefreshLogs => {
+            if let Ok(mut state) = inner.lock() {
+                state.log_lines = dtc_core::logging::recent_lines(500);
+            }
+            Refresh::LOGS
+        }
+        AppEvent::LogsNotice(message) => {
+            if let Ok(mut state) = inner.lock() {
+                state.logs_notice = message;
+            }
+            Refresh::LOGS
+        }
         AppEvent::DialogChanged => Refresh::DIALOG,
         AppEvent::DialogClosed => {
             if let Ok(mut state) = inner.lock() {
@@ -480,7 +532,10 @@ fn apply_event(inner: &Arc<Mutex<Inner>>, event: AppEvent) -> Refresh {
         AppEvent::DialogSelectScope(index) => {
             if let Ok(mut state) = inner.lock() {
                 if let Some(pending) = state.pending.as_mut() {
-                    pending.scope_index = index;
+                    if pending.scope_index != index {
+                        pending.scope_index = index;
+                        pending.manager_index = 0;
+                    }
                 }
             }
             Refresh::DIALOG
@@ -502,9 +557,18 @@ fn apply_event(inner: &Arc<Mutex<Inner>>, event: AppEvent) -> Refresh {
             }
             Refresh::CUSTOM_PROBE
         }
+        AppEvent::DialogCustomVersionSourceEdited(value) => {
+            if let Ok(mut state) = inner.lock() {
+                if let Some(pending) = state.pending.as_mut() {
+                    pending.custom_version_source = value.trim().to_string();
+                }
+            }
+            Refresh::DIALOG
+        }
         AppEvent::DialogInstallConfirmed {
             scope,
             configure_sources,
+            custom_version_source,
         } => {
             if let Ok(mut state) = inner.lock() {
                 if let Some(scope) = scope {
@@ -512,6 +576,9 @@ fn apply_event(inner: &Arc<Mutex<Inner>>, event: AppEvent) -> Refresh {
                 }
                 if let Some(value) = configure_sources {
                     state.settings.configure_mirror_env = value;
+                }
+                if let Some((tool_id, value)) = custom_version_source {
+                    state.settings.set_custom_version_source(&tool_id, &value);
                 }
                 let _ = state.settings.save(&DataPaths::settings_file());
                 state.pending = None;
@@ -552,6 +619,9 @@ fn refresh_ui(ui: &AppWindow, inner: &Arc<Mutex<Inner>>, refresh: Refresh) {
     if refresh.contains(Refresh::CUSTOM_PROBE) {
         sync_custom_probe(ui, inner);
     }
+    if refresh.contains(Refresh::LOGS) {
+        refresh_logs(ui, inner);
+    }
 }
 
 #[cfg(test)]
@@ -582,6 +652,7 @@ mod tests {
             selected_flow: None,
             pending_flow_delete: None,
             pending_flow_run: None,
+            pending_flow_input: None,
             pending_flow_import: None,
             flow_notice: String::new(),
             flows_expanded: false,
@@ -599,6 +670,9 @@ mod tests {
             health_summary: String::new(),
             health_notice: String::new(),
             health_running: false,
+            logs_visible: false,
+            log_lines: Vec::new(),
+            logs_notice: String::new(),
         }))
     }
 

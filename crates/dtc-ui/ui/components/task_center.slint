@@ -1,4 +1,4 @@
-﻿//! 任务中心：任务列表、日志与重试入口。
+//! 任务中心：任务列表、日志与重试入口。
 
 import { Button, ListView, ProgressIndicator } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
@@ -14,7 +14,7 @@ export component TaskCenter inherits Rectangle {
     in property <bool> selected-task-retryable;
     in property <bool> selected-task-can-switch-source;
     in property <bool> selected-task-can-elevate-retry;
-    // 推荐操作：0 无，1 重试，2 换源重试，3 提权重试
+    // 推荐操作：0 无，1 重试，2 换源重试，3 提权重试，4 环境体检，5 清理下载缓存
     in property <int> selected-task-recommended-action;
     in property <string> selected-task-recommendation;
     in property <[LogRowUI]> selected-task-logs;
@@ -24,6 +24,8 @@ export component TaskCenter inherits Rectangle {
     callback select-task(string);
     callback retry-task(string, int);
     callback cancel-task(string);
+    callback health-check();
+    callback clear-cache();
 
     Rectangle {
         width: parent.width;
@@ -167,6 +169,18 @@ export component TaskCenter inherits Rectangle {
                                         text: "提权重试";
                                         clicked => {
                                             root.retry-task(root.selected-task-id, 2);
+                                        }
+                                    }
+                                    if root.selected-task-recommended-action == 4 : PrimaryButton {
+                                        text: "环境体检";
+                                        clicked => {
+                                            root.health-check();
+                                        }
+                                    }
+                                    if root.selected-task-recommended-action == 5 : PrimaryButton {
+                                        text: "清理下载缓存";
+                                        clicked => {
+                                            root.clear-cache();
                                         }
                                     }
                                     if root.selected-task-active : Button {

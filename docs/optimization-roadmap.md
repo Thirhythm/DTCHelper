@@ -6,6 +6,8 @@
 
 功能闭环（检测 → 安装 → 卸载 → 扩展/附加组件 → 自定义流程）已经完整，剩余空间主要在**可靠性/安全**、**工程可维护性**和**产品化扩展**三条线上。
 
+> 更新（2026-12-18）：前文各“已实现”条目中标注“后续可……”的遗留项已全部收尾，详见第二十三节；尚未开始的独立功能（多版本切换、CLI、环境快照、应用自更新、远程工具库、平台化细节）仍按原记录保留。
+
 ## 一、可靠性（最高优先级）
 
 | 方向 | 现状 | 建议 |
@@ -234,3 +236,16 @@
 - **文档**：README 补充 `all` / `any` 说明与组合示例；本条记录为路线图 §四.6 的后续扩展。
 - **测试**：`validates_conditions_http_and_retries` 增加 7 条组合条件校验用例；新增 `combines_conditions_with_all_and_any` 覆盖预览判定（执行 / 跳过）、`且` / `或` 描述、运行时组合条件执行与跳过日志；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace` 全部通过。
 
+## 二十三、已实现条目遗留项收尾（2026-12-18）
+
+- **校验配置与版本 API 摘要**：`version.rs` 从版本 API 条目递归提取「文件名 + SHA-256」摘要，支持 GitHub Release `assets[].digest`（`sha256:...`）、Go JSON `files[].sha256`，以及带 `sha256` / `checksum` 与 `name` / `filename` / `path` 的 JSON 元数据；`VersionEntry` / `ResolvedVersion` / `CachedVersion` / 版本列表缓存均透传摘要。安装编排在未显式配置 `artifacts.*.sha256` / `checksums` 时按安装包文件名匹配摘要，下载缓存复用与校验自动生效。新增 Gradle、Terraform、Rust、CMake、PowerShell 的校验文件配置（连同原有 Node.js 共 6 个工具；其余由 API 摘要覆盖或上游未提供 SHA-256）。
+- **下载重试设置**：`Settings` 新增 `downloadRetries`（0–10）与 `downloadRetryBaseDelayMs`（100–10000），设置页「下载重试」可修改并保存；`RetryPolicy` 支持自定义重试次数与基础退避（仍按 1×/2×/4×/8× 指数增长）。`DownloadClient` 持有可更新的默认策略，安装、流程下载与附加组件共用；安装请求仍显式携带策略。旧版 `settings.json` 缺失字段回退 3 次 / 600ms。
+- **镜像统计时间衰减**：`MirrorStat` 新增 `lastUpdated`；排序得分使用 7 天半衰期的时间衰减权重，并在记录新结果前先按半衰期衰减历史计数，旧失败长期影响逐渐淡出。设置页镜像摘要显示近期失败率；旧版无时间戳记录保持原行为。
+- **自定义镜像独立版本来源**：`Settings.customVersionSources` 按工具保存独立版本来源地址；`version_cache` 新增 `resolve_cached_with_version_base`、`list_versions_cached_with_version_base`、`list_versions_refresh_with_version_base`，使用独立来源解析版本与版本列表而下载地址仍按自定义镜像模板构建（缓存按来源地址隔离，并丢弃来源返回的下载地址）。安装对话框自定义镜像下新增「版本来源」输入框，安装编排通过 `InstallRequest.version_base_url` 透传。
+- **安装事务化扩展**：`installer` 安装动作支持 YAML `backup: true` 或 `backupDir`（模板）开启安装目录级备份；安装前递归备份旧安装目录，失败回滚时恢复目录，成功或未产生副作用时清理备份。包管理器失败清理与正常卸载在缺少 `uninstall.args` / `script` 时，依据安装参数为 npm / pnpm / uv / pipx / winget / scoop 推断卸载命令；同时修复 `junction::read_target` 在部分环境下返回 `Global\` 前缀导致健康检查误判的问题。
+- **结构化错误一键操作**：`RecommendedAction` 新增 `HealthCheck` 与 `ClearCache`；`DiskFull` 推荐清理下载缓存，`NotFound` 推荐环境体检；任务中心新增对应主按钮，分别一键运行环境体检（跳转设置页）或清理下载缓存，且对已无重试能力的失败任务同样可用。
+- **应用内日志查看与一键反馈**：`logging` 新增 `log_files` / `recent_lines`（跨轮转文件、最新在前）与 `package_feedback`（zip 包含全部日志与 `diagnostics.txt` 诊断信息）；设置页新增「日志与反馈」分组与「查看日志 / 一键打包反馈」，新增 `LogViewer` 模态组件（刷新、打包、关闭）与 `state/logs.rs` 状态归约；反馈包保存位置由系统保存对话框选择。
+- **安装对话框包管理器切换**：`package_manager` 新增 `alternative_managers` / `manager_choices` / `adapt_action`，支持 npm ↔ pnpm（`install`↔`add`、PATH 切换）与 uv ↔ pipx（`tool install` 增删、PATH）；安装对话框在「安装方式」下新增「包管理器」下拉框，所选管理器写入安装记录 `InstallRecord.manager`，安装、卸载、失败回滚均按所选管理器适配参数与卸载命令。
+- **流程条件取反与变量交互输入**：`FlowCondition` 新增 `Not(Box<FlowCondition>)`，YAML 通过 `when.not`（单个子条件映射）使用，可与 `all` / `any` 嵌套并受 4 层限制，描述为「非…」；`FlowConfig` 新增 `inputs`（`name` / `label` / `default` / `placeholder` / `required`），校验变量名与重复定义并纳入已知变量；新增 `initial_variables`、`plan_with_variables`、`FlowEngine::run_with_variables`。界面新增 `FlowInputDialog`，运行含 `inputs` 的流程前先收集输入（必填校验），再把输入值应用于预览确认、执行与失败重试；CLI 新增 `dtc-verify flow <文件> --var 名称=值`（可配合 `--dry-run`）。
+- **文档**：README 同步补充校验/摘要、重试设置、镜像衰减、自定义版本来源、安装目录备份、包管理器切换、`when.not` 与 `inputs` 用法。
+- **测试与校验**：新增摘要提取与缓存透传、重试设置解析与持久化、镜像衰减与记录前衰减、自定义版本来源缓存隔离、安装目录备份恢复、包管理器参数适配与卸载推断、日志跨轮转读取与反馈 zip、`when.not` / `inputs` 校验与运行等测试；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace --tests` 全部通过（测试时将 `LOCALAPPDATA` / `APPDATA` 指向工作区内的可写测试目录）。

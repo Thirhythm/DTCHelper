@@ -435,6 +435,10 @@ pub struct InstallActionConfig {
     pub path: Option<String>,
     /// Root directory for a system-scope install in manager mode.
     pub base_dir: Option<String>,
+    /// installer 模式失败时是否备份并恢复安装目录。
+    pub backup: bool,
+    /// 需要备份的安装目录（模板）；设置后自动启用目录级备份。
+    pub backup_dir: Option<String>,
 }
 
 impl InstallActionConfig {

@@ -15,11 +15,11 @@ impl App {
                 )
             })
             .unwrap_or((None, None, None));
-        if let Some(id) = pending_flow_run {
+        if let Some((id, values)) = pending_flow_run {
             if let Some(ui) = self.ui.upgrade() {
                 ui.set_confirm_visible(false);
             }
-            self.start_flow_by_id(&id);
+            self.start_flow_by_id(&id, values);
             return;
         }
         if let Some(source) = pending_flow_import {
@@ -110,6 +110,17 @@ impl App {
                 None => return,
             }
         };
+        let manager = self
+            .inner
+            .lock()
+            .ok()
+            .and_then(|inner| {
+                inner
+                    .settings
+                    .install_of(tool_id)
+                    .and_then(|record| record.manager.clone())
+            })
+            .and_then(|value| ManagerKind::from_name(&value));
         let task_id = format!("{}-uninstall", tool.id);
         if let Ok(mut inner) = self.inner.lock() {
             inner.retry.insert(
@@ -136,6 +147,7 @@ impl App {
                             tool: &task_tool,
                             scope,
                             version: version.clone(),
+                            manager,
                         },
                         &context,
                     )

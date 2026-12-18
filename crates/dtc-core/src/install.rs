@@ -17,10 +17,10 @@ use crate::package_manager;
 use crate::shortcut;
 use crate::tasks::{ErrorKind, TaskContext, TaskError};
 use crate::uninstall::{UninstallRequest, cleanup_partial_install};
-use crate::version::VersionResolver;
-use crate::version_cache::{VersionCache, resolve_cached};
+use crate::version::{VersionDigest, VersionResolver, digest_for};
+use crate::version_cache::{VersionCache, resolve_cached_with_version_base};
 use crate::win::archive;
-use crate::win::download::{DownloadClient, RetryHandler};
+use crate::win::download::{DownloadClient, RetryHandler, RetryPolicy};
 use crate::win::elevation;
 use crate::win::env;
 use crate::win::hash;
@@ -37,8 +37,16 @@ pub struct InstallRequest<'a> {
     pub version: Option<String>,
     /// 版本目录携带的精确下载地址（无模板工具使用）。
     pub download_url: Option<String>,
+    /// 版本目录/版本 API 携带的文件摘要，按安装包文件名匹配后使用。
+    pub download_digests: Vec<VersionDigest>,
+    /// 下载重试策略（次数与基础退避）。
+    pub retry_policy: RetryPolicy,
+    /// 用户在安装对话框中选择的包管理器；为空时使用 YAML 默认管理器。
+    pub manager: Option<ManagerKind>,
     /// 自定义镜像地址；仅 `mirror_id` 为 `custom` 时使用。
     pub mirror_url: Option<String>,
+    /// 自定义镜像单独指定的版本来源地址；为空时沿用 `mirror_url`。
+    pub version_base_url: Option<String>,
     /// 用户自定义的镜像回退顺序（按镜像 id）；为空时按 YAML 顺序。
     pub mirror_order: Vec<String>,
     /// 安装后写入的包管理器软件源；为空表示不配置。
@@ -96,13 +104,15 @@ impl InstallService {
         context.log(format!("开始安装 {}（{}）", tool.name, scope.label()));
         context.progress(Some(0.0), Some("解析版本"));
 
-        let action = tool.install_for(scope).ok_or_else(|| {
+        let base_action = tool.install_for(scope).ok_or_else(|| {
             TaskError::failed(format!("{} 未配置{}安装方式", tool.name, scope.label()))
         })?;
+        // 安装对话框可把 npm 切换为 pnpm、uv 切换为 pipx；按选择适配安装参数与 PATH。
+        let action = adapt_install_action(base_action, request.manager)?;
 
         // 包管理器自行下载安装，跳过本应用的下载阶段。
         let manager_kind = if action.mode == InstallMode::Manager {
-            Some(manager_kind_of(action)?)
+            Some(manager_kind_of(&action)?)
         } else {
             None
         };
@@ -138,7 +148,10 @@ impl InstallService {
                 mirror,
                 request.version.as_deref(),
                 download_url,
+                &request.download_digests,
+                request.version_base_url.as_deref(),
                 package_install,
+                request.retry_policy,
                 context,
             )
             .await
@@ -465,11 +478,15 @@ async fn prepare_artifact(
     mirror: &MirrorOption,
     requested_version: Option<&str>,
     download_url: Option<String>,
+    download_digests: &[VersionDigest],
+    version_base_url: Option<&str>,
     skip_download: bool,
+    retry_policy: RetryPolicy,
     context: &TaskContext,
 ) -> Result<PreparedArtifact, TaskError> {
     context.log(format!("使用下载源 {}", mirror.name));
     let mut download_url = download_url;
+    let mut api_digests: Vec<VersionDigest> = download_digests.to_vec();
     let version = match requested_version
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -479,17 +496,21 @@ async fn prepare_artifact(
             requested.to_string()
         }
         None => {
-            let resolved = resolve_cached(
+            let resolved = resolve_cached_with_version_base(
                 downloads,
                 &VersionCache::default_cache(),
                 tool,
                 &mirror.id,
                 &mirror.base_url,
+                version_base_url,
             )
             .await
             .map_err(TaskError::failed)?;
             if download_url.is_none() {
                 download_url = resolved.download_url.clone();
+            }
+            if !resolved.digests.is_empty() {
+                api_digests = resolved.digests.clone();
             }
             if resolved.from_fallback {
                 context.warning(format!(
@@ -527,6 +548,15 @@ async fn prepare_artifact(
         },
     };
     apply_checksum(&mut artifact, tool, scope, mirror, &version)?;
+    if artifact.sha256.is_none() {
+        if let Some(digest) = digest_for(&api_digests, &artifact.file_name) {
+            context.log(format!(
+                "使用版本 API 提供的 SHA-256 摘要：{}",
+                artifact.file_name
+            ));
+            artifact.sha256 = Some(digest);
+        }
+    }
 
     context.log(format!("下载地址：{}", artifact.url));
     context.log(format!("镜像源：{}", mirror.name));
@@ -602,13 +632,14 @@ async fn prepare_artifact(
             retry_context.warning(format!("下载中断，第 {attempt} 次重试：{reason}"));
         });
         downloads
-            .download_with_retry(
+            .download_with_policy(
                 &artifact.url,
                 &destination,
                 Some(reporter),
                 Some(cancel_flag),
                 Duration::from_secs(1800),
                 Some(on_retry),
+                retry_policy,
             )
             .await
             .map_err(TaskError::from)?;
@@ -1216,24 +1247,199 @@ impl DirectorySnapshot {
 struct InstallerRollback {
     env: EnvSnapshot,
     previous_location: Option<String>,
+    dir_backup: Option<DirectoryBackup>,
 }
 
 impl InstallerRollback {
-    fn capture(tool: &ToolDefinition, scope: InstallScope, action: &InstallActionConfig) -> Self {
+    fn capture(
+        tool: &ToolDefinition,
+        scope: InstallScope,
+        action: &InstallActionConfig,
+        variables: &[(String, String)],
+        context: &TaskContext,
+    ) -> Self {
         let keys = action
             .env
             .iter()
             .map(|(key, _)| key.clone())
             .collect::<Vec<_>>();
+        let previous_location = ToolDetector::installed_location(tool);
+        let dir_backup = if action.backup || action.backup_dir.is_some() {
+            installer_backup_root(action, variables, previous_location.as_deref())
+                .and_then(|root| DirectoryBackup::capture(&root, &tool.id, context))
+        } else {
+            None
+        };
         Self {
             env: EnvSnapshot::capture(scope, &keys),
-            previous_location: ToolDetector::installed_location(tool),
+            previous_location,
+            dir_backup,
         }
     }
 
     fn previously_installed(&self) -> bool {
         self.previous_location.is_some()
     }
+
+    fn discard_backup(&self, context: &TaskContext) {
+        if let Some(backup) = &self.dir_backup {
+            backup.discard(context);
+        }
+    }
+}
+
+/// 安装器失败时恢复的安装目录备份。
+struct DirectoryBackup {
+    original: PathBuf,
+    backup: PathBuf,
+}
+
+impl DirectoryBackup {
+    fn capture(original: &Path, tool_id: &str, context: &TaskContext) -> Option<Self> {
+        Self::capture_in(
+            original,
+            tool_id,
+            &DataPaths::temp_dir().join("installer-backup"),
+            context,
+        )
+    }
+
+    fn capture_in(
+        original: &Path,
+        tool_id: &str,
+        backup_directory: &Path,
+        context: &TaskContext,
+    ) -> Option<Self> {
+        if !original.is_dir() {
+            context.warning(format!(
+                "待备份的安装目录不存在，跳过目录级备份：{}",
+                original.display()
+            ));
+            return None;
+        }
+        let backup = backup_directory.join(format!("{tool_id}-{}", millis()));
+        if backup.exists() {
+            let _ = std::fs::remove_dir_all(&backup);
+        }
+        if let Err(error) = copy_directory_recursive(original, &backup) {
+            context.warning(format!(
+                "备份安装目录失败（{}）：{error}",
+                original.display()
+            ));
+            let _ = std::fs::remove_dir_all(&backup);
+            return None;
+        }
+        context.log(format!(
+            "已备份安装目录 {} → {}",
+            original.display(),
+            backup.display()
+        ));
+        Some(Self {
+            original: original.to_path_buf(),
+            backup,
+        })
+    }
+
+    fn restore(&self, context: &TaskContext) {
+        if !self.backup.is_dir() {
+            context.warning(format!(
+                "安装目录备份已不存在，无法恢复：{}",
+                self.backup.display()
+            ));
+            return;
+        }
+        if self.original.exists() {
+            if let Err(error) = std::fs::remove_dir_all(&self.original) {
+                context.warning(format!(
+                    "恢复安装目录前无法清理 {}：{error}",
+                    self.original.display()
+                ));
+                return;
+            }
+        }
+        if let Some(parent) = self.original.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match std::fs::rename(&self.backup, &self.original)
+            .or_else(|_| copy_directory_recursive(&self.backup, &self.original))
+        {
+            Ok(()) => {
+                let _ = std::fs::remove_dir_all(&self.backup);
+                context.success(format!("已从备份恢复安装目录 {}", self.original.display()));
+            }
+            Err(error) => context.warning(format!(
+                "恢复安装目录失败（备份位于 {}）：{error}",
+                self.backup.display()
+            )),
+        }
+    }
+
+    fn discard(&self, context: &TaskContext) {
+        if self.backup.exists() {
+            match std::fs::remove_dir_all(&self.backup) {
+                Ok(()) => context.log(format!("已删除安装目录备份 {}", self.backup.display())),
+                Err(error) => context.warning(format!(
+                    "无法删除安装目录备份 {}：{error}",
+                    self.backup.display()
+                )),
+            }
+        }
+    }
+}
+
+fn copy_directory_recursive(source: &Path, target: &Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(target)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let destination = target.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_directory_recursive(&entry.path(), &destination)?;
+        } else if file_type.is_file() {
+            std::fs::copy(entry.path(), &destination)?;
+        }
+    }
+    Ok(())
+}
+
+/// 解析 installer 目录级备份的根目录：优先 `backupDir` 模板，否则按已检测到的
+/// 可执行文件目录推断（`bin` / `cmd` / `sbin` 子目录回退到上一级）。
+fn installer_backup_root(
+    action: &InstallActionConfig,
+    variables: &[(String, String)],
+    previous_location: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(template) = action
+        .backup_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let rendered = render_template(template, variables).ok()?;
+        let expanded = path_utils::expand_environment(&rendered);
+        let normalized = path_utils::normalize(&expanded);
+        return (!normalized.is_empty()).then(|| PathBuf::from(normalized));
+    }
+    if !action.backup {
+        return None;
+    }
+    let executable = PathBuf::from(previous_location?);
+    let parent = executable.parent()?.to_path_buf();
+    let lower = parent
+        .file_name()
+        .map(|name| name.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+    let root = if matches!(lower.as_str(), "bin" | "cmd" | "sbin") {
+        parent.parent()?.to_path_buf()
+    } else {
+        parent
+    };
+    // 不备份磁盘根目录之类的危险路径。
+    root.parent()?;
+    Some(root)
 }
 
 /// 管理器模式的回滚状态。
@@ -1399,6 +1605,7 @@ async fn rollback_installer(
                 tool: request.tool,
                 scope: request.scope,
                 version: request.version.clone(),
+                manager: request.manager,
             },
             context,
         )
@@ -1408,6 +1615,9 @@ async fn rollback_installer(
         }
     }
     restore_env_snapshot(&state.env, context).await;
+    if let Some(backup) = &state.dir_backup {
+        backup.restore(context);
+    }
 }
 
 async fn rollback_package_manager(
@@ -1425,6 +1635,7 @@ async fn rollback_package_manager(
                 tool: request.tool,
                 scope: request.scope,
                 version: request.version.clone(),
+                manager: request.manager,
             },
             context,
         )
@@ -1589,16 +1800,19 @@ async fn run_installer(
         extra_env.push((key.clone(), value));
     }
 
-    let rollback = InstallerRollback::capture(tool, scope, action);
+    let rollback = InstallerRollback::capture(tool, scope, action, &variables, context);
     let outcome = run_installer_steps(scope, &executable, &args, &extra_env, context).await;
     match outcome {
         Ok(()) => {
+            rollback.discard_backup(context);
             verify_after_installer(tool, context).await;
             Ok(())
         }
         Err(failure) => {
             if failure.changed {
                 rollback_installer(request, &rollback, &failure.error, context).await;
+            } else {
+                rollback.discard_backup(context);
             }
             Err(failure.error)
         }
@@ -1689,6 +1903,25 @@ fn manager_kind_of(action: &InstallActionConfig) -> Result<ManagerKind, TaskErro
     })
 }
 
+/// 按安装对话框中选择的包管理器适配动作；未选择时沿用 YAML 默认管理器。
+fn adapt_install_action(
+    base: &InstallActionConfig,
+    target: Option<ManagerKind>,
+) -> Result<InstallActionConfig, TaskError> {
+    if base.mode != InstallMode::Manager {
+        return Ok(base.clone());
+    }
+    let base_kind = manager_kind_of(base)?;
+    let kind = target.unwrap_or(base_kind);
+    package_manager::adapt_action(base, kind).ok_or_else(|| {
+        TaskError::failed(format!(
+            "不支持把安装管理器 {} 切换为 {}",
+            base_kind.as_str(),
+            kind.as_str()
+        ))
+    })
+}
+
 async fn install_with_manager(
     request: &InstallRequest<'_>,
     mirror: &MirrorOption,
@@ -1698,9 +1931,11 @@ async fn install_with_manager(
     context: &TaskContext,
 ) -> Result<(), TaskError> {
     let tool = request.tool;
-    let action = tool
+    let base_action = tool
         .install_for(request.scope)
         .ok_or_else(|| TaskError::failed("缺少安装动作配置"))?;
+    let action_owned = adapt_install_action(base_action, Some(kind))?;
+    let action = &action_owned;
 
     let variables = install_variables(
         tool,
@@ -2372,6 +2607,7 @@ mod tests {
                 base_url: npmmirror.base_url.clone(),
                 successes: 0,
                 failures: 3,
+                last_updated: 0,
             },
         );
         stats.insert(
@@ -2382,6 +2618,7 @@ mod tests {
                 base_url: tuna.base_url.clone(),
                 successes: 3,
                 failures: 0,
+                last_updated: 0,
             },
         );
 
@@ -2600,5 +2837,77 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn installer_directory_backup_restores_old_install() {
+        let base = test_dir("installer-dir-backup");
+        let original = base.join("app");
+        fs::create_dir_all(original.join("sub")).expect("创建安装目录失败");
+        fs::write(original.join("old.txt"), "old").expect("写入旧文件失败");
+        fs::write(original.join("sub").join("deep.txt"), "deep").expect("写入旧文件失败");
+
+        let original_for_task = original.clone();
+        let backups_for_task = base.join("backups");
+        TaskQueue::new(None)
+            .run("dir-backup", "dir-backup", move |context| {
+                let original = original_for_task.clone();
+                let backups = backups_for_task.clone();
+                async move {
+                    let backup = DirectoryBackup::capture_in(&original, "demo", &backups, &context)
+                        .expect("应创建目录备份");
+                    fs::write(original.join("old.txt"), "changed").expect("覆盖失败");
+                    fs::write(original.join("added.txt"), "new").expect("写入新文件失败");
+                    fs::remove_dir_all(original.join("sub")).expect("删除旧子目录失败");
+                    backup.restore(&context);
+                    Ok::<(), TaskError>(())
+                }
+            })
+            .await;
+
+        assert_eq!(
+            fs::read_to_string(original.join("old.txt")).unwrap_or_default(),
+            "old"
+        );
+        assert_eq!(
+            fs::read_to_string(original.join("sub").join("deep.txt")).unwrap_or_default(),
+            "deep"
+        );
+        assert!(!original.join("added.txt").exists());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn installer_backup_root_prefers_template_and_falls_back_to_detected_dir() {
+        let base = InstallActionConfig {
+            mode: InstallMode::Installer,
+            manager: None,
+            executable: None,
+            args: Vec::new(),
+            env: Vec::new(),
+            config_file: None,
+            path: None,
+            base_dir: None,
+            backup: true,
+            backup_dir: None,
+        };
+        let derived = installer_backup_root(&base, &[], Some(r"C:\Apps\Demo\bin\demo.exe"))
+            .expect("应从已检测位置推断备份目录");
+        assert_eq!(derived.to_string_lossy().to_lowercase(), r"c:\apps\demo");
+
+        let templated = InstallActionConfig {
+            backup_dir: Some(r"{{installDir}}\sub".to_string()),
+            ..base.clone()
+        };
+        let variables = vec![("installDir".to_string(), r"C:\Apps\Demo".to_string())];
+        let root = installer_backup_root(&templated, &variables, None).expect("应渲染备份模板");
+        assert_eq!(root.to_string_lossy().to_lowercase(), r"c:\apps\demo\sub");
+
+        let disabled = InstallActionConfig {
+            backup: false,
+            backup_dir: None,
+            ..base
+        };
+        assert!(installer_backup_root(&disabled, &[], Some(r"C:\Apps\Demo\demo.exe")).is_none());
     }
 }

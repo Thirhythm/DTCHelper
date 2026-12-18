@@ -26,6 +26,31 @@ const MAX_RETRIES: u32 = 3;
 /// 重试基础退避时间，按次数指数增长。
 const RETRY_BASE_DELAY_MS: u64 = 600;
 
+/// 下载重试策略：最大重试次数与首次退避（毫秒）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryPolicy {
+    pub max_retries: u32,
+    pub base_delay_ms: u64,
+}
+
+impl RetryPolicy {
+    pub fn clamped(self) -> Self {
+        Self {
+            max_retries: self.max_retries.min(10),
+            base_delay_ms: self.base_delay_ms.clamp(100, 10_000),
+        }
+    }
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: MAX_RETRIES,
+            base_delay_ms: RETRY_BASE_DELAY_MS,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub enum DownloadError {
     Canceled,
@@ -203,6 +228,7 @@ pub struct DownloadClient {
     direct: reqwest::Client,
     proxied: Option<reqwest::Client>,
     proxy: SystemProxy,
+    retry_policy: std::sync::Mutex<RetryPolicy>,
 }
 
 impl DownloadClient {
@@ -220,7 +246,24 @@ impl DownloadClient {
             direct,
             proxied,
             proxy,
+            retry_policy: std::sync::Mutex::new(RetryPolicy::default()),
         })
+    }
+
+    /// 更新此客户端默认的重试策略（供安装、流程、附加组件等下载共用）。
+    pub fn set_retry_policy(&self, policy: RetryPolicy) {
+        let mut slot = self
+            .retry_policy
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        *slot = policy.clamped();
+    }
+
+    pub fn retry_policy(&self) -> RetryPolicy {
+        self.retry_policy
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .clamped()
     }
 
     pub fn system_proxy(&self) -> &SystemProxy {
@@ -355,6 +398,31 @@ impl DownloadClient {
         timeout: Duration,
         on_retry: Option<RetryHandler>,
     ) -> Result<PathBuf, DownloadError> {
+        self.download_with_policy(
+            url,
+            destination,
+            on_progress,
+            is_canceled,
+            timeout,
+            on_retry,
+            self.retry_policy(),
+        )
+        .await
+    }
+
+    /// 按设置中的重试次数与基础退避执行下载（可带 `on_retry` 回调）。
+    #[allow(clippy::too_many_arguments)]
+    pub async fn download_with_policy(
+        &self,
+        url: &str,
+        destination: &Path,
+        on_progress: Option<ProgressHandler>,
+        is_canceled: Option<CancelFlag>,
+        timeout: Duration,
+        on_retry: Option<RetryHandler>,
+        policy: RetryPolicy,
+    ) -> Result<PathBuf, DownloadError> {
+        let policy = policy.clamped();
         if let Some(parent) = destination.parent() {
             tokio::fs::create_dir_all(parent).await?;
         }
@@ -372,7 +440,8 @@ impl DownloadClient {
                 Ok(response) => response,
                 Err(error) => {
                     if !is_retryable(&error)
-                        || !schedule_retry(&mut retries, &error, &on_retry, &is_canceled).await?
+                        || !schedule_retry(&mut retries, policy, &error, &on_retry, &is_canceled)
+                            .await?
                     {
                         return Err(error);
                     }
@@ -474,7 +543,8 @@ impl DownloadClient {
                         return Err(DownloadError::Canceled);
                     }
                     if !is_retryable(&error)
-                        || !schedule_retry(&mut retries, &error, &on_retry, &is_canceled).await?
+                        || !schedule_retry(&mut retries, policy, &error, &on_retry, &is_canceled)
+                            .await?
                     {
                         return Err(error);
                     }
@@ -552,27 +622,28 @@ fn is_retryable(error: &DownloadError) -> bool {
     matches!(error, DownloadError::Network(_))
 }
 
-/// 第 `retry` 次重试的退避时长：600ms、1.2s、2.4s，最长 4.8s。
-fn retry_delay(retry: u32) -> Duration {
+/// 第 `retry` 次重试的退避时长：基础退避 × 1、2、4、8，最长 8 倍基础值。
+fn retry_delay(retry: u32, base_delay_ms: u64) -> Duration {
     let factor = 2_u64.saturating_pow(retry.saturating_sub(1).min(3));
-    Duration::from_millis(RETRY_BASE_DELAY_MS * factor)
+    Duration::from_millis(base_delay_ms.saturating_mul(factor))
 }
 
 /// 记录一次重试并等待退避；达到上限时返回 false，由调用方返回原错误。
 async fn schedule_retry(
     retries: &mut u32,
+    policy: RetryPolicy,
     error: &DownloadError,
     on_retry: &Option<RetryHandler>,
     is_canceled: &Option<CancelFlag>,
 ) -> Result<bool, DownloadError> {
-    if *retries >= MAX_RETRIES {
+    if *retries >= policy.max_retries {
         return Ok(false);
     }
     *retries += 1;
     if let Some(handler) = on_retry {
         handler(*retries, &error.to_string());
     }
-    wait_before_retry(retry_delay(*retries), is_canceled).await?;
+    wait_before_retry(retry_delay(*retries, policy.base_delay_ms), is_canceled).await?;
     Ok(true)
 }
 
@@ -673,10 +744,23 @@ mod tests {
 
     #[test]
     fn retry_backoff_grows_and_caps() {
-        assert_eq!(retry_delay(1), Duration::from_millis(600));
-        assert_eq!(retry_delay(2), Duration::from_millis(1200));
-        assert_eq!(retry_delay(3), Duration::from_millis(2400));
-        assert_eq!(retry_delay(9), Duration::from_millis(4800));
+        assert_eq!(retry_delay(1, 600), Duration::from_millis(600));
+        assert_eq!(retry_delay(2, 600), Duration::from_millis(1200));
+        assert_eq!(retry_delay(3, 600), Duration::from_millis(2400));
+        assert_eq!(retry_delay(9, 600), Duration::from_millis(4800));
+        assert_eq!(retry_delay(1, 1000), Duration::from_millis(1000));
+        assert_eq!(RetryPolicy::default().max_retries, MAX_RETRIES);
+        assert_eq!(
+            RetryPolicy {
+                max_retries: 99,
+                base_delay_ms: 1
+            }
+            .clamped(),
+            RetryPolicy {
+                max_retries: 10,
+                base_delay_ms: 100
+            }
+        );
 
         assert!(is_retryable(&DownloadError::Network("连接被重置".into())));
         // HTTP 状态码、证书与磁盘错误不重试。

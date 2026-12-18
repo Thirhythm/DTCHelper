@@ -552,6 +552,9 @@ fn parse_install(
                 config_file,
                 path: action.text("path"),
                 base_dir: action.text("baseDir"),
+                backup: bool_value(action.get("backup")).unwrap_or(false)
+                    || action.text("backupDir").is_some(),
+                backup_dir: action.text("backupDir"),
             },
         ));
     }

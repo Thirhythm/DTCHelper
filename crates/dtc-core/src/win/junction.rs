@@ -29,5 +29,14 @@ pub fn exists(link: &Path) -> bool {
 
 /// 读取联接指向的目标目录。
 pub fn read_target(link: &Path) -> io::Result<PathBuf> {
-    junction::get_target(link)
+    let target = junction::get_target(link)?;
+    let text = target.to_string_lossy();
+    // 部分 Windows 环境下底层返回 `Global\C:\...` 前缀；去掉对象管理器命名空间前缀。
+    if let Some(rest) = text.strip_prefix(r"Global\") {
+        return Ok(PathBuf::from(rest));
+    }
+    if let Some(rest) = text.strip_prefix(r"\??\") {
+        return Ok(PathBuf::from(rest));
+    }
+    Ok(target)
 }

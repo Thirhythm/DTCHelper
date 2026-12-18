@@ -43,6 +43,8 @@ artifacts:
   user:
     fileName: 'terraform_{{version}}_windows_amd64.zip'
     url: '{{mirror}}/terraform/{{version}}/{{fileName}}'
+    checksums:
+      url: '{{mirror}}/terraform/{{version}}/terraform_{{version}}_SHA256SUMS'
 
 install:
   user:

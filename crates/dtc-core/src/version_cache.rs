@@ -13,7 +13,7 @@ use serde_json::{Map, Value, json};
 
 use crate::mirror_stats::normalize_base_url;
 use crate::models::ToolDefinition;
-use crate::version::{ResolvedVersion, VersionEntry, VersionResolver};
+use crate::version::{ResolvedVersion, VersionDigest, VersionEntry, VersionResolver};
 use crate::win::download::DownloadClient;
 use crate::win::paths::DataPaths;
 
@@ -31,6 +31,8 @@ pub type LatestVersions = HashMap<String, String>;
 pub struct CachedVersion {
     pub version: String,
     pub download_url: Option<String>,
+    /// 版本 API 返回的文件摘要。
+    pub digests: Vec<VersionDigest>,
     /// Unix 时间戳（秒）。
     pub updated_at: u64,
 }
@@ -82,7 +84,18 @@ impl VersionCache {
         version: &str,
         download_url: Option<&str>,
     ) -> Option<CachedVersion> {
-        self.store_at(key, version, download_url, now_seconds())
+        self.store_with_digests(key, version, download_url, &[])
+    }
+
+    /// 保存版本号、下载地址与版本 API 摘要。
+    pub fn store_with_digests(
+        &self,
+        key: &str,
+        version: &str,
+        download_url: Option<&str>,
+        digests: &[VersionDigest],
+    ) -> Option<CachedVersion> {
+        self.store_with_digests_at(key, version, download_url, digests, now_seconds())
     }
 
     pub fn store_at(
@@ -90,6 +103,17 @@ impl VersionCache {
         key: &str,
         version: &str,
         download_url: Option<&str>,
+        now: u64,
+    ) -> Option<CachedVersion> {
+        self.store_with_digests_at(key, version, download_url, &[], now)
+    }
+
+    pub fn store_with_digests_at(
+        &self,
+        key: &str,
+        version: &str,
+        download_url: Option<&str>,
+        digests: &[VersionDigest],
         now: u64,
     ) -> Option<CachedVersion> {
         let key = key.trim();
@@ -103,6 +127,7 @@ impl VersionCache {
                 .map(str::trim)
                 .filter(|value| !value.is_empty())
                 .map(str::to_string),
+            digests: digests.to_vec(),
             updated_at: now,
         };
         let mut entries = self.lock_entries();
@@ -241,11 +266,41 @@ pub async fn list_versions_cached(
     mirror_id: &str,
     mirror_base_url: &str,
 ) -> Vec<VersionEntry> {
-    let key = list_cache_key(&tool.id, mirror_id, mirror_base_url);
+    list_versions_cached_with_version_base(downloads, cache, tool, mirror_id, mirror_base_url, None)
+        .await
+}
+
+/// 与 [`list_versions_cached`] 相同，但版本来源地址可以与下载地址（自定义镜像）分离。
+pub async fn list_versions_cached_with_version_base(
+    downloads: &DownloadClient,
+    cache: &VersionListCache,
+    tool: &ToolDefinition,
+    mirror_id: &str,
+    mirror_base_url: &str,
+    version_base_url: Option<&str>,
+) -> Vec<VersionEntry> {
+    let effective = effective_version_base(mirror_base_url, version_base_url);
+    let key = list_cache_key(&tool.id, mirror_id, &effective);
     if let Some(entries) = cache.fresh(&key) {
-        return entries;
+        return entries
+            .into_iter()
+            .map(|mut entry| {
+                if !same_base(&effective, mirror_base_url) {
+                    entry.download_url = None;
+                }
+                entry
+            })
+            .collect();
     }
-    list_versions_refresh(downloads, cache, tool, mirror_id, mirror_base_url).await
+    list_versions_refresh_with_version_base(
+        downloads,
+        cache,
+        tool,
+        mirror_id,
+        mirror_base_url,
+        version_base_url,
+    )
+    .await
 }
 
 /// 忽略缓存重新拉取可安装版本列表，成功后覆盖缓存。
@@ -256,15 +311,36 @@ pub async fn list_versions_refresh(
     mirror_id: &str,
     mirror_base_url: &str,
 ) -> Vec<VersionEntry> {
+    list_versions_refresh_with_version_base(
+        downloads,
+        cache,
+        tool,
+        mirror_id,
+        mirror_base_url,
+        None,
+    )
+    .await
+}
+
+/// 忽略缓存重新拉取版本列表；版本来源可与下载地址（自定义镜像）分离。
+pub async fn list_versions_refresh_with_version_base(
+    downloads: &DownloadClient,
+    cache: &VersionListCache,
+    tool: &ToolDefinition,
+    mirror_id: &str,
+    mirror_base_url: &str,
+    version_base_url: Option<&str>,
+) -> Vec<VersionEntry> {
+    let effective = effective_version_base(mirror_base_url, version_base_url);
     let resolver = VersionResolver::new(downloads);
-    let entries = resolver
-        .list_versions(tool, mirror_id, mirror_base_url)
-        .await;
+    let mut entries = resolver.list_versions(tool, mirror_id, &effective).await;
+    if !same_base(&effective, mirror_base_url) {
+        for entry in &mut entries {
+            entry.download_url = None;
+        }
+    }
     if !entries.is_empty() {
-        cache.store(
-            &list_cache_key(&tool.id, mirror_id, mirror_base_url),
-            &entries,
-        );
+        cache.store(&list_cache_key(&tool.id, mirror_id, &effective), &entries);
     }
     entries
 }
@@ -277,21 +353,57 @@ pub async fn resolve_cached(
     mirror_id: &str,
     mirror_base_url: &str,
 ) -> Result<ResolvedVersion, String> {
-    let key = cache_key(&tool.id, mirror_base_url);
+    resolve_cached_with_version_base(downloads, cache, tool, mirror_id, mirror_base_url, None).await
+}
+
+/// 解析最新版本；`version_base_url` 可选，用于自定义镜像单独指定版本来源。
+pub async fn resolve_cached_with_version_base(
+    downloads: &DownloadClient,
+    cache: &VersionCache,
+    tool: &ToolDefinition,
+    mirror_id: &str,
+    mirror_base_url: &str,
+    version_base_url: Option<&str>,
+) -> Result<ResolvedVersion, String> {
+    let effective = effective_version_base(mirror_base_url, version_base_url);
+    let same = same_base(&effective, mirror_base_url);
+    let key = cache_key(&tool.id, &effective);
     if let Some(entry) = cache.fresh(&key) {
         return Ok(ResolvedVersion {
             version: entry.version,
             from_fallback: false,
             note: None,
-            download_url: entry.download_url,
+            download_url: if same { entry.download_url } else { None },
+            digests: entry.digests,
         });
     }
     let resolver = VersionResolver::new(downloads);
-    let resolved = resolver.resolve(tool, mirror_id, mirror_base_url).await?;
+    let mut resolved = resolver.resolve(tool, mirror_id, &effective).await?;
+    if !same {
+        resolved.download_url = None;
+    }
     if !resolved.from_fallback && !resolved.version.trim().is_empty() {
-        cache.store(&key, &resolved.version, resolved.download_url.as_deref());
+        cache.store_with_digests(
+            &key,
+            &resolved.version,
+            resolved.download_url.as_deref(),
+            &resolved.digests,
+        );
     }
     Ok(resolved)
+}
+
+/// 版本来源实际使用的地址：配置了自定义来源时优先使用它，否则沿用镜像地址。
+pub fn effective_version_base(mirror_base_url: &str, version_base_url: Option<&str>) -> String {
+    version_base_url
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(normalize_base_url)
+        .unwrap_or_else(|| normalize_base_url(mirror_base_url))
+}
+
+fn same_base(left: &str, right: &str) -> bool {
+    normalize_base_url(left).eq_ignore_ascii_case(&normalize_base_url(right))
 }
 
 fn now_seconds() -> u64 {
@@ -331,6 +443,7 @@ fn load_from(path: &Path) -> BTreeMap<String, CachedVersion> {
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                     .map(str::to_string),
+                digests: load_digests(item.get("digests")),
                 updated_at: item.get("updatedAt").and_then(Value::as_u64).unwrap_or(0),
             },
         );
@@ -349,6 +462,7 @@ fn save_to(path: &Path, entries: &BTreeMap<String, CachedVersion>) {
             json!({
                 "version": entry.version,
                 "downloadUrl": entry.download_url,
+                "digests": save_digests(&entry.digests),
                 "updatedAt": entry.updated_at,
             }),
         );
@@ -394,6 +508,7 @@ fn load_lists_from(path: &Path) -> BTreeMap<String, CachedVersionList> {
                     .map(str::trim)
                     .filter(|value| !value.is_empty())
                     .map(str::to_string),
+                digests: load_digests(entry.get("digests")),
             });
         }
         if entries.is_empty() {
@@ -423,6 +538,7 @@ fn save_lists_to(path: &Path, lists: &BTreeMap<String, CachedVersionList>) {
                 json!({
                     "version": entry.version,
                     "downloadUrl": entry.download_url,
+                    "digests": save_digests(&entry.digests),
                 })
             })
             .collect();
@@ -449,6 +565,39 @@ fn write_atomic(path: &Path, content: String) {
         let _ = fs::remove_file(path);
     }
     let _ = fs::rename(&temporary, path);
+}
+
+fn load_digests(value: Option<&Value>) -> Vec<VersionDigest> {
+    value
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let file_name = item.get("fileName")?.as_str()?.trim();
+            let sha256 = item.get("sha256")?.as_str()?.trim();
+            if file_name.is_empty() || sha256.is_empty() {
+                return None;
+            }
+            Some(VersionDigest {
+                file_name: file_name.to_string(),
+                sha256: sha256.to_string(),
+            })
+        })
+        .collect()
+}
+
+fn save_digests(digests: &[VersionDigest]) -> Value {
+    Value::Array(
+        digests
+            .iter()
+            .map(|digest| {
+                json!({
+                    "fileName": digest.file_name,
+                    "sha256": digest.sha256,
+                })
+            })
+            .collect(),
+    )
 }
 
 #[cfg(test)]
@@ -552,10 +701,12 @@ mod tests {
             VersionEntry {
                 version: "2.0.0".to_string(),
                 download_url: Some("https://example.com/2.zip".to_string()),
+                digests: Vec::new(),
             },
             VersionEntry {
                 version: "1.0.0".to_string(),
                 download_url: None,
+                digests: Vec::new(),
             },
         ];
         assert!(cache.store_at("demo|official|url", &entries, 1_000));
@@ -590,6 +741,7 @@ mod tests {
             &[VersionEntry {
                 version: "  ".to_string(),
                 download_url: None,
+                digests: Vec::new(),
             }],
             1_000
         ));
@@ -615,6 +767,7 @@ mod tests {
         let entries = vec![VersionEntry {
             version: "3.1.0".to_string(),
             download_url: None,
+            digests: Vec::new(),
         }];
         assert!(cache.store(&key, &entries));
         assert_eq!(
@@ -653,6 +806,7 @@ mod tests {
             &[VersionEntry {
                 version: "0.0.1".to_string(),
                 download_url: None,
+                digests: Vec::new(),
             }]
         ));
 
@@ -670,6 +824,118 @@ mod tests {
             cache.fresh(&key).map(|list| list[0].version.clone()),
             Some("2.3.4".to_string()),
             "强制刷新后应覆盖缓存"
+        );
+        let _ = fs::remove_dir_all(&directory);
+    }
+
+    #[test]
+    fn persists_version_api_digests() {
+        let path = test_file("digests");
+        let cache = VersionCache::new(path.clone(), Duration::from_secs(100));
+        let digests = vec![VersionDigest {
+            file_name: "demo-win64.zip".to_string(),
+            sha256: "4d3d2f2e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e".to_string(),
+        }];
+        cache
+            .store_with_digests_at(
+                "demo|https://example.com",
+                "1.0.0",
+                Some("https://example.com/demo-win64.zip"),
+                &digests,
+                1_000,
+            )
+            .expect("应写入缓存");
+        let reloaded = VersionCache::new(path.clone(), Duration::from_secs(100));
+        let entry = reloaded
+            .fresh_at("demo|https://example.com", 1_050)
+            .expect("应命中缓存");
+        assert_eq!(entry.digests, digests);
+        let _ = fs::remove_dir_all(path.parent().expect("父目录"));
+    }
+
+    #[tokio::test]
+    async fn custom_version_base_isolated_in_cache_and_drops_download_url() {
+        let tool = crate::registry::parse(
+            "schema: 1\n\
+             id: demo\n\
+             name: 演示\n\
+             detect:\n  executable: demo.exe\n\
+             version:\n  sources:\n    - type: constant\n      value: '1.0.0'\n\
+             install:\n  user:\n    mode: portable\n\
+             mirrors:\n  - id: custom\n    name: 自定义\n    baseUrl: https://download.example/demo\n",
+            "test.yaml",
+        )
+        .expect("配置应当解析成功");
+        let mirror_base = "https://download.example/demo";
+        let version_base = "https://official.example/versions";
+        let effective = effective_version_base(mirror_base, Some(version_base));
+        assert_eq!(effective, version_base);
+
+        let directory = test_directory("version-base");
+        let cache = VersionCache::new(
+            directory.join("version_cache.json"),
+            Duration::from_secs(100),
+        );
+        let digests = vec![VersionDigest {
+            file_name: "demo.zip".to_string(),
+            sha256: "4d3d2f2e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e".to_string(),
+        }];
+        cache
+            .store_with_digests(
+                &cache_key(&tool.id, &effective),
+                "3.1.0",
+                Some("https://official.example/versions/demo.zip"),
+                &digests,
+            )
+            .expect("应写入缓存");
+        let list_cache = VersionListCache::new(
+            directory.join("version_list_cache.json"),
+            Duration::from_secs(100),
+        );
+        list_cache.store(
+            &list_cache_key(&tool.id, "custom", &effective),
+            &[VersionEntry {
+                version: "3.1.0".to_string(),
+                download_url: Some("https://official.example/versions/demo.zip".to_string()),
+                digests: digests.clone(),
+            }],
+        );
+        let downloads = DownloadClient::new().expect("初始化下载客户端失败");
+
+        let resolved = resolve_cached_with_version_base(
+            &downloads,
+            &cache,
+            &tool,
+            "custom",
+            mirror_base,
+            Some(version_base),
+        )
+        .await
+        .expect("应命中自定义版本来源的缓存");
+        assert_eq!(resolved.version, "3.1.0");
+        assert!(
+            resolved.download_url.is_none(),
+            "下载应继续使用自定义镜像模板"
+        );
+        assert_eq!(resolved.digests, digests);
+
+        let entries = list_versions_cached_with_version_base(
+            &downloads,
+            &list_cache,
+            &tool,
+            "custom",
+            mirror_base,
+            Some(version_base),
+        )
+        .await;
+        assert_eq!(entries.len(), 1);
+        assert!(entries[0].download_url.is_none());
+        assert_eq!(entries[0].digests, digests);
+        // 未配置独立版本来源时使用不同的缓存键，不会误用上面的缓存。
+        assert!(
+            list_cache
+                .fresh(&list_cache_key(&tool.id, "custom", mirror_base))
+                .is_none()
         );
         let _ = fs::remove_dir_all(&directory);
     }

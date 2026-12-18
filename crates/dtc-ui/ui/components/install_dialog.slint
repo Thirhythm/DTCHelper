@@ -1,4 +1,4 @@
-﻿//! 安装向导对话框：安装配置、镜像配置与扩展选项三步。
+//! 安装向导对话框：安装配置、镜像配置与扩展选项三步。
 
 import { Button, CheckBox, ComboBox, LineEdit, ProgressIndicator, ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
@@ -13,6 +13,9 @@ export component InstallDialog inherits Rectangle {
     in property <bool> dialog-show-scope;
     in property <[string]> dialog-scope-labels;
     in property <int> dialog-scope-index;
+    in property <bool> dialog-manager-visible: false;
+    in property <[string]> dialog-manager-labels: [];
+    in-out property <int> dialog-manager-index: 0;
 
     in property <bool> dialog-allow-version;
     in property <[string]> dialog-version-labels;
@@ -28,6 +31,7 @@ export component InstallDialog inherits Rectangle {
     in-out property <int> dialog-mirror-index;
     in property <bool> dialog-custom-visible;
     in-out property <string> dialog-custom-url;
+    in-out property <string> dialog-custom-version-source;
     in property <string> dialog-custom-error;
     in property <string> dialog-custom-probe;
     in property <bool> dialog-custom-probe-error;
@@ -56,11 +60,13 @@ export component InstallDialog inherits Rectangle {
     callback dialog-next();
     callback dialog-confirm();
     callback dialog-select-scope(int);
+    callback dialog-select-manager(string);
     callback dialog-select-version(string);
     callback dialog-reload-versions();
     callback dialog-select-mirror(string);
     callback dialog-select-package(string);
     callback dialog-custom-url-edited(string);
+    callback dialog-custom-version-source-edited(string);
     callback dialog-toggle-dependency(int, bool);
     callback dialog-select-dependency-version(int, string);
     callback dialog-toggle-dependency-extension(int, int, bool);
@@ -160,6 +166,19 @@ export component InstallDialog inherits Rectangle {
                                             }
                                         }
                                     }
+                                    if root.dialog-manager-visible : Text {
+                                        text: "包管理器";
+                                        color: Theme.muted-color;
+                                        font-size: 12px;
+                                        vertical-stretch: 0;
+                                    }
+                                    if root.dialog-manager-visible : ComboBox {
+                                        model: root.dialog-manager-labels;
+                                        current-index <=> root.dialog-manager-index;
+                                        selected(value) => {
+                                            root.dialog-select-manager(value);
+                                        }
+                                    }
 
                                     HorizontalLayout {
                                         height: 24px;
@@ -248,6 +267,13 @@ export component InstallDialog inherits Rectangle {
                                         placeholder-text: "https://mirror.example.com/";
                                         edited(value) => {
                                             root.dialog-custom-url-edited(value);
+                                        }
+                                    }
+                                    if root.dialog-custom-visible : LineEdit {
+                                        text <=> root.dialog-custom-version-source;
+                                        placeholder-text: "版本来源（可选），如 https://nodejs.org/dist";
+                                        edited(value) => {
+                                            root.dialog-custom-version-source-edited(value);
                                         }
                                     }
                                     if root.dialog-custom-visible && root.dialog-custom-error != "" : Text {
@@ -455,4 +481,3 @@ export component InstallDialog inherits Rectangle {
             }
         }
 }
-

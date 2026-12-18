@@ -2,7 +2,10 @@
 
 use super::*;
 
-use dtc_core::version_cache::{list_cache_key, list_versions_cached, list_versions_refresh};
+use dtc_core::version_cache::{
+    effective_version_base, list_cache_key, list_versions_cached,
+    list_versions_cached_with_version_base, list_versions_refresh_with_version_base,
+};
 
 impl App {
     /// 加载主工具版本列表；命中缓存时立即显示，否则异步请求。
@@ -30,15 +33,29 @@ impl App {
                 return;
             };
             let (mirror_id, base_url) = dialog_mirror(pending);
+            let version_source = pending
+                .is_custom_mirror()
+                .then(|| pending.custom_version_source.trim().to_string())
+                .filter(|value| !value.is_empty());
+            let effective_base = effective_version_base(&base_url, version_source.as_deref());
             let custom_empty = pending.is_custom_mirror() && pending.custom_url.trim().is_empty();
-            (tool, mirror_id, base_url, custom_empty, pending.generation)
+            (
+                tool,
+                mirror_id,
+                base_url,
+                version_source,
+                effective_base,
+                custom_empty,
+                pending.generation,
+            )
         };
-        let (tool, mirror_id, base_url, custom_empty, generation) = plan;
+        let (tool, mirror_id, base_url, version_source, effective_base, custom_empty, generation) =
+            plan;
         let cached = if custom_empty || force {
             None
         } else {
             self.version_list_cache
-                .fresh(&list_cache_key(&tool.id, &mirror_id, &base_url))
+                .fresh(&list_cache_key(&tool.id, &mirror_id, &effective_base))
         };
         let had_cache = cached.is_some();
 
@@ -78,21 +95,23 @@ impl App {
             let entries = match app.download_client() {
                 Ok(downloads) => {
                     if force {
-                        list_versions_refresh(
+                        list_versions_refresh_with_version_base(
                             &downloads,
                             &app.version_list_cache,
                             &tool,
                             &mirror_id,
                             &base_url,
+                            version_source.as_deref(),
                         )
                         .await
                     } else {
-                        list_versions_cached(
+                        list_versions_cached_with_version_base(
                             &downloads,
                             &app.version_list_cache,
                             &tool,
                             &mirror_id,
                             &base_url,
+                            version_source.as_deref(),
                         )
                         .await
                     }

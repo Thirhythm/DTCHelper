@@ -7,7 +7,8 @@ use serde_json::Value;
 
 use crate::detection::ToolDetector;
 use crate::models::{
-    InstallMode, InstallScope, MANAGER_NAMES, ManagerKind, ToolDefinition, render_template,
+    InstallActionConfig, InstallMode, InstallScope, MANAGER_NAMES, ManagerKind, ToolDefinition,
+    render_template,
 };
 use crate::package_manager;
 use crate::tasks::{ErrorKind, TaskContext, TaskError};
@@ -21,6 +22,8 @@ pub struct UninstallRequest<'a> {
     pub tool: &'a ToolDefinition,
     pub scope: InstallScope,
     pub version: Option<String>,
+    /// 安装时实际使用的包管理器；为空时使用 YAML 默认管理器。
+    pub manager: Option<ManagerKind>,
 }
 
 struct UninstallEntry {
@@ -45,14 +48,14 @@ impl UninstallService {
     ) -> Result<(), TaskError> {
         let tool = request.tool;
         let scope = request.scope;
-        let action = tool.install_for(scope).ok_or_else(|| {
+        let base_action = tool.install_for(scope).ok_or_else(|| {
             TaskError::failed(format!("{} 未配置{}安装方式", tool.name, scope.label()))
         })?;
 
         context.log(format!("开始卸载 {}（{}）", tool.name, scope.label()));
         context.progress(Some(0.05), Some("清理安装文件"));
 
-        match action.mode {
+        match base_action.mode {
             InstallMode::Portable => remove_portable(tool, context)?,
             InstallMode::Installer => {
                 if has_script(tool) {
@@ -62,19 +65,28 @@ impl UninstallService {
                 }
             }
             InstallMode::Manager => {
-                let Some(kind) = action.manager_kind() else {
+                let Some(base_kind) = base_action.manager_kind() else {
                     return Err(TaskError::failed(format!(
                         "不支持的安装管理器：{}（可选 {}）",
-                        action.manager.as_deref().unwrap_or("未指定"),
+                        base_action.manager.as_deref().unwrap_or("未指定"),
                         MANAGER_NAMES.join("/")
                     )));
                 };
+                let kind = request.manager.unwrap_or(base_kind);
+                let Some(action) = package_manager::adapt_action(base_action, kind) else {
+                    return Err(TaskError::failed(format!(
+                        "不支持把安装管理器 {} 切换为 {}",
+                        base_kind.as_str(),
+                        kind.as_str()
+                    )));
+                };
+                let switched = kind != base_kind;
                 if kind == ManagerKind::Rustup {
                     remove_managed_install(&request, context).await?;
-                } else if has_script(tool) {
+                } else if !switched && has_script(tool) {
                     run_custom_uninstall(tool, context).await?;
                 } else {
-                    run_manager_uninstall(&request, kind, context).await?;
+                    run_manager_uninstall(&request, kind, &action, context).await?;
                 }
             }
         }
@@ -119,11 +131,11 @@ pub async fn cleanup_partial_install(
 ) -> Result<(), TaskError> {
     let tool = request.tool;
     let scope = request.scope;
-    let action = tool.install_for(scope).ok_or_else(|| {
+    let base_action = tool.install_for(scope).ok_or_else(|| {
         TaskError::failed(format!("{} 未配置{}安装方式", tool.name, scope.label()))
     })?;
 
-    match action.mode {
+    match base_action.mode {
         InstallMode::Portable => Ok(()),
         InstallMode::Installer => {
             if has_script(tool) {
@@ -139,17 +151,26 @@ pub async fn cleanup_partial_install(
             }
         }
         InstallMode::Manager => {
-            let Some(kind) = action.manager_kind() else {
+            let Some(base_kind) = base_action.manager_kind() else {
                 context.log("未知的安装管理器，跳过残留清理");
                 return Ok(());
             };
+            let kind = request.manager.unwrap_or(base_kind);
             if kind == ManagerKind::Rustup {
                 return Ok(());
             }
-            if has_script(tool) {
+            let Some(action) = package_manager::adapt_action(base_action, kind) else {
+                context.log(format!(
+                    "不支持把安装管理器 {} 切换为 {}，跳过残留清理",
+                    base_kind.as_str(),
+                    kind.as_str()
+                ));
+                return Ok(());
+            };
+            if kind == base_kind && has_script(tool) {
                 run_custom_uninstall(tool, context).await
             } else {
-                match run_manager_uninstall(&request, kind, context).await {
+                match run_manager_uninstall(&request, kind, &action, context).await {
                     Ok(()) => Ok(()),
                     Err(error) => {
                         context.log(format!("跳过残留清理：{error}"));
@@ -255,17 +276,28 @@ async fn run_custom_uninstall(
 async fn run_manager_uninstall(
     request: &UninstallRequest<'_>,
     kind: ManagerKind,
+    action: &InstallActionConfig,
     context: &TaskContext,
 ) -> Result<(), TaskError> {
     let tool = request.tool;
-    let raw_args = tool
-        .uninstall
-        .as_ref()
-        .map(|spec| spec.args.clone())
-        .unwrap_or_default();
+    let base_kind = tool
+        .install_for(request.scope)
+        .and_then(|item| item.manager_kind());
+    let switched = base_kind != Some(kind);
+    let mut raw_args = if switched {
+        Vec::new()
+    } else {
+        tool.uninstall
+            .as_ref()
+            .map(|spec| spec.args.clone())
+            .unwrap_or_default()
+    };
+    if raw_args.is_empty() {
+        raw_args = package_manager::derive_uninstall_args(kind, &action.args);
+    }
     if raw_args.is_empty() {
         return Err(TaskError::failed(format!(
-            "{} 未配置 {} 卸载方式，请填写 uninstall.script 或 uninstall.args",
+            "{} 未配置 {} 卸载方式，且无法从安装参数推断；请填写 uninstall.script 或 uninstall.args",
             tool.name,
             kind.as_str()
         )));

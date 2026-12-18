@@ -47,9 +47,13 @@ artifacts:
   user:
     fileName: 'rustup-init.exe'
     url: '{{mirror}}/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe'
+    checksums:
+      url: '{{mirror}}/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe.sha256'
   system:
     fileName: 'rustup-init.exe'
     url: '{{mirror}}/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe'
+    checksums:
+      url: '{{mirror}}/rustup/dist/x86_64-pc-windows-msvc/rustup-init.exe.sha256'
 
 install:
   user:

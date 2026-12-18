@@ -43,9 +43,13 @@ artifacts:
   user:
     fileName: 'cmake-{{version}}-windows-x86_64.zip'
     url: '{{mirror}}/v{{version}}/{{fileName}}'
+    checksums:
+      url: '{{mirror}}/v{{version}}/{{fileName}}.sha256'
   system:
     fileName: 'cmake-{{version}}-windows-x86_64.msi'
     url: '{{mirror}}/v{{version}}/{{fileName}}'
+    checksums:
+      url: '{{mirror}}/v{{version}}/{{fileName}}.sha256'
 
 install:
   user:

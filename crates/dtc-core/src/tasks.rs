@@ -51,6 +51,10 @@ pub enum RecommendedAction {
     Retry,
     SwitchSource,
     Elevate,
+    /// 一键运行环境体检（PATH、联接、残留目录等）。
+    HealthCheck,
+    /// 一键清理下载缓存，释放磁盘空间。
+    ClearCache,
 }
 
 impl RecommendedAction {
@@ -59,6 +63,8 @@ impl RecommendedAction {
             Self::Retry => "重试",
             Self::SwitchSource => "换源重试",
             Self::Elevate => "提权重试",
+            Self::HealthCheck => "环境体检",
+            Self::ClearCache => "清理下载缓存",
         }
     }
 }
@@ -98,8 +104,8 @@ impl ErrorKind {
                 Some("请关闭代理、VPN 或 HTTPS 扫描软件后重试，并确认系统时间准确")
             }
             Self::Permission => Some("请尝试以管理员身份运行，或改用用户级安装"),
-            Self::DiskFull => Some("请清理磁盘空间后重试"),
-            Self::NotFound => Some("请确认工具或依赖已安装，或重新加载配置后重试"),
+            Self::DiskFull => Some("请清理下载缓存或磁盘空间后重试"),
+            Self::NotFound => Some("请确认工具或依赖已安装，可运行环境体检检查 PATH 与联接"),
             Self::Integrity => Some("下载文件校验未通过，请切换下载源后重试"),
             Self::Canceled => None,
             Self::Other => None,
@@ -111,9 +117,9 @@ impl ErrorKind {
         match self {
             Self::Network | Self::Certificate | Self::Integrity => RecommendedAction::SwitchSource,
             Self::Permission => RecommendedAction::Elevate,
-            Self::DiskFull | Self::NotFound | Self::Canceled | Self::Other => {
-                RecommendedAction::Retry
-            }
+            Self::DiskFull => RecommendedAction::ClearCache,
+            Self::NotFound => RecommendedAction::HealthCheck,
+            Self::Canceled | Self::Other => RecommendedAction::Retry,
         }
     }
 }
@@ -603,13 +609,19 @@ mod tests {
         );
         assert_eq!(
             ErrorKind::DiskFull.recommended_action(),
-            RecommendedAction::Retry
+            RecommendedAction::ClearCache
+        );
+        assert_eq!(
+            ErrorKind::NotFound.recommended_action(),
+            RecommendedAction::HealthCheck
         );
         assert_eq!(
             ErrorKind::Canceled.recommended_action(),
             RecommendedAction::Retry
         );
         assert_eq!(RecommendedAction::Elevate.label(), "提权重试");
+        assert_eq!(RecommendedAction::HealthCheck.label(), "环境体检");
+        assert_eq!(RecommendedAction::ClearCache.label(), "清理下载缓存");
     }
 
     #[tokio::test]

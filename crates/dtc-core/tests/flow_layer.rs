@@ -730,3 +730,128 @@ steps:
             .any(|entry| entry.message.contains("流程「临时目录流程」执行完成"))
     );
 }
+
+#[test]
+fn validates_not_condition_and_input_definitions() {
+    let cases: Vec<(&str, &str)> = vec![
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 取反\n    type: mkdir\n    path: C:/demo\n    when:\n      not: hello\n",
+            "when.not 必须是键值映射",
+        ),
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 取反\n    type: mkdir\n    path: C:/demo\n    when:\n      path: C:/a\n      not:\n        path: C:/b\n",
+            "when 不能与 not 组合同时使用",
+        ),
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 取反\n    type: mkdir\n    path: C:/demo\n    when:\n      not:\n        all:\n          - path: C:/a\n      all:\n        - path: C:/b\n",
+            "when 不能同时使用 not 与 all / any",
+        ),
+        (
+            "schema: 1\nname: 演示\ninputs:\n  - name: 1bad\n    label: 错误\nsteps:\n  - name: 目录\n    type: mkdir\n    path: C:/demo\n",
+            "输入变量名不合法",
+        ),
+        (
+            "schema: 1\nname: 演示\ninputs:\n  - name: target\n    default: a\n  - name: target\n    default: b\nsteps:\n  - name: 目录\n    type: mkdir\n    path: C:/demo\n",
+            "输入变量重复定义",
+        ),
+    ];
+    for (content, expected) in cases {
+        let config = flow::parse(content, "case", None, false);
+        assert!(config.has_errors(), "应识别为校验失败：{expected}");
+        let messages: Vec<&str> = config
+            .issues
+            .iter()
+            .map(|issue| issue.message.as_str())
+            .collect();
+        assert!(
+            messages.iter().any(|message| message.contains(expected)),
+            "缺少期望错误文案：{expected}\n实际：{messages:?}"
+        );
+    }
+
+    let config = flow::parse(
+        "schema: 1\nname: 输入流程\ninputs:\n  - name: target\n    label: 目标目录\n    default: C:/default\n    required: true\nsteps:\n  - name: 创建\n    type: mkdir\n    path: ${target}\n    when:\n      not:\n        path: C:/skip\n",
+        "input",
+        None,
+        false,
+    );
+    assert!(!config.has_errors(), "{:?}", config.issues);
+    assert_eq!(config.inputs.len(), 1);
+    assert_eq!(config.inputs[0].label, "目标目录");
+    assert!(config.inputs[0].required);
+    let plan = flow::plan_with_variables(&config, &[("target".into(), "C:/override".into())]);
+    assert_eq!(plan.steps[0].status, PlanStatus::Run);
+    assert!(
+        plan.steps[0].summary.contains("C:/override"),
+        "{}",
+        plan.steps[0].summary
+    );
+    assert!(plan.steps[0].note.contains("非"), "{}", plan.steps[0].note);
+}
+
+#[tokio::test]
+async fn runs_flow_with_interactive_inputs_and_not_condition() {
+    let directory = temp_dir("flow-input");
+    let base = directory.display().to_string().replace('\\', "/");
+    let content = format!(
+        "schema: 1
+name: 输入流程
+variables:
+  base: \"{base}\"
+inputs:
+  - name: target
+    label: 目标目录
+    default: \"{base}/default\"
+    required: true
+steps:
+  - name: 创建目标
+    type: mkdir
+    path: ${{target}}/made
+  - name: 取反后跳过
+    type: mkdir
+    path: ${{base}}/not-skip
+    when:
+      not:
+        path: ${{base}}
+  - name: 取反后执行
+    type: mkdir
+    path: ${{base}}/not-run
+    when:
+      not:
+        path: ${{base}}/missing-and-more.txt
+"
+    );
+    let config = flow::parse(&content, "input", None, false);
+    assert!(!config.has_errors(), "{:?}", config.issues);
+
+    let downloads = DownloadClient::new().expect("初始化下载客户端失败");
+    let engine = FlowEngine::new(&downloads, &[]);
+    let queue = TaskQueue::new(None);
+    let override_value = format!("{base}/override");
+    let overrides = vec![("target".to_string(), override_value.clone())];
+    let (status, snapshot) = queue
+        .run("flow-input", "输入流程", move |context| async move {
+            engine
+                .run_with_variables(&config, &context, &overrides)
+                .await
+        })
+        .await;
+    assert_eq!(
+        status,
+        TaskStatus::Succeeded,
+        "{:?}",
+        snapshot
+            .logs
+            .iter()
+            .map(|entry| entry.message.as_str())
+            .collect::<Vec<_>>()
+    );
+    assert!(PathBuf::from(&override_value).join("made").is_dir());
+    assert!(
+        !PathBuf::from(format!("{base}/default"))
+            .join("made")
+            .exists()
+    );
+    assert!(!directory.join("not-skip").exists());
+    assert!(directory.join("not-run").is_dir());
+}

@@ -44,6 +44,8 @@ artifacts:
   user:
     fileName: 'PowerShell-{{version}}-win-x64.zip'
     url: '{{mirror}}/PowerShell/PowerShell/releases/download/v{{version}}/{{fileName}}'
+    checksums:
+      url: '{{mirror}}/PowerShell/PowerShell/releases/download/v{{version}}/hashes.sha256'
 
 install:
   user:

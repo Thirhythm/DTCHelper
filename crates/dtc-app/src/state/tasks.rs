@@ -36,9 +36,9 @@ impl App {
                     self.spawn_install_steps(vec![step]);
                 }
             }
-            RetryAction::Flow(flow_id) => {
-                self.dispatch(AppEvent::SelectFlow(flow_id));
-                self.run_selected_flow();
+            RetryAction::Flow(flow_id, values) => {
+                self.dispatch(AppEvent::SelectFlow(flow_id.clone()));
+                self.start_flow_by_id(&flow_id, values);
             }
             RetryAction::Uninstall {
                 tool_id,
@@ -159,9 +159,12 @@ pub(super) fn refresh_tasks(ui: &AppWindow, inner: &Arc<Mutex<Inner>>) {
     ui.set_selected_task_can_elevate_retry(can_elevate_retry);
     ui.set_selected_task_recommended_action(recommended_code(recommended));
     let recommendation = match recommended {
-        Some(action @ (RecommendedAction::SwitchSource | RecommendedAction::Elevate)) => {
-            format!("建议：{}", action.label())
-        }
+        Some(
+            action @ (RecommendedAction::SwitchSource
+            | RecommendedAction::Elevate
+            | RecommendedAction::HealthCheck
+            | RecommendedAction::ClearCache),
+        ) => format!("建议：{}", action.label()),
         _ => String::new(),
     };
     ui.set_selected_task_recommendation(SharedString::from(recommendation));
@@ -236,6 +239,7 @@ pub(super) fn next_mirror_step(mut step: InstallStep) -> Option<InstallStep> {
     let next_id = step.tool.mirrors[index].id.clone();
     step.mirror_id = next_id;
     step.mirror_url = None;
+    step.version_base_url = None;
     step.download_url = None;
     Some(step)
 }
@@ -282,22 +286,23 @@ pub(super) fn resolve_recommended_action(
     can_elevate_retry: bool,
     retryable: bool,
 ) -> Option<RecommendedAction> {
-    if !retryable {
-        return None;
-    }
     match preferred {
         RecommendedAction::SwitchSource if can_switch_source => Some(preferred),
         RecommendedAction::Elevate if can_elevate_retry => Some(preferred),
-        _ => Some(RecommendedAction::Retry),
+        RecommendedAction::HealthCheck | RecommendedAction::ClearCache => Some(preferred),
+        _ if retryable => Some(RecommendedAction::Retry),
+        _ => None,
     }
 }
 
-/// 推荐动作对应的界面编码：0 无，1 重试，2 换源重试，3 提权重试。
+/// 推荐动作对应的界面编码：0 无，1 重试，2 换源重试，3 提权重试，4 环境体检，5 清理下载缓存。
 fn recommended_code(action: Option<RecommendedAction>) -> i32 {
     match action {
         Some(RecommendedAction::Retry) => 1,
         Some(RecommendedAction::SwitchSource) => 2,
         Some(RecommendedAction::Elevate) => 3,
+        Some(RecommendedAction::HealthCheck) => 4,
+        Some(RecommendedAction::ClearCache) => 5,
         None => 0,
     }
 }

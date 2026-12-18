@@ -18,6 +18,7 @@ use dtc_core::registry::ToolRegistry;
 use dtc_core::settings::Settings;
 use dtc_core::tasks::{RecommendedAction, TaskError, TaskQueue, TaskSnapshot, TaskStatus};
 use dtc_core::uninstall::{UninstallRequest, UninstallService};
+use dtc_core::version::VersionDigest;
 use dtc_core::version::VersionEntry;
 use dtc_core::version_cache::{LatestVersions, VersionCache, VersionListCache};
 use dtc_core::win::download::{DownloadClient, DownloadError};
@@ -34,6 +35,7 @@ mod events;
 mod flows;
 mod health;
 mod icons;
+mod logs;
 mod tasks;
 mod uninstall;
 mod versions;
@@ -44,6 +46,7 @@ use events::*;
 use flows::*;
 use health::*;
 use icons::*;
+use logs::*;
 use tasks::*;
 use view::*;
 
@@ -108,7 +111,11 @@ struct PendingInstall {
     mirror_urls: Vec<String>,
     has_mirror_choice: bool,
     mirror_index: usize,
+    /// 安装对话框中选择的包管理器下标（0 为 YAML 默认管理器）。
+    manager_index: usize,
     custom_url: String,
+    /// 自定义镜像单独使用的版本来源地址（为空沿用 `custom_url`）。
+    custom_version_source: String,
     custom_error: String,
     custom_probe: String,
     custom_probe_error: bool,
@@ -135,6 +142,18 @@ struct PendingInstall {
     version_request: u64,
 }
 
+/// 等待用户填写的流程交互变量。
+#[derive(Clone)]
+struct PendingFlowInput {
+    flow_id: String,
+    names: Vec<String>,
+    labels: Vec<String>,
+    values: Vec<String>,
+    placeholders: Vec<String>,
+    required: Vec<bool>,
+    notice: String,
+}
+
 /// 一次确认产生的安装步骤：依赖 → 编辑器 → 主工具，按顺序执行。
 #[derive(Clone)]
 struct InstallStep {
@@ -142,8 +161,11 @@ struct InstallStep {
     scope: InstallScope,
     mirror_id: String,
     mirror_url: Option<String>,
+    version_base_url: Option<String>,
+    manager: Option<ManagerKind>,
     version: Option<String>,
     download_url: Option<String>,
+    download_digests: Vec<VersionDigest>,
     package_source: Option<PackageSource>,
     extensions: Vec<String>,
     addons: Vec<String>,
@@ -156,7 +178,7 @@ struct InstallStep {
 #[derive(Clone)]
 enum RetryAction {
     Install(Box<InstallStep>),
-    Flow(String),
+    Flow(String, Vec<(String, String)>),
     Uninstall {
         tool_id: String,
         scope: InstallScope,
@@ -179,7 +201,9 @@ struct Inner {
     selected_flow: Option<String>,
     pending_flow_delete: Option<String>,
     /// 等待确认后运行的流程 id（运行前预览）。
-    pending_flow_run: Option<String>,
+    pending_flow_run: Option<(String, Vec<(String, String)>)>,
+    /// 等待用户填写的流程交互变量。
+    pending_flow_input: Option<PendingFlowInput>,
     /// 等待确认后导入的流程文件。
     pending_flow_import: Option<PathBuf>,
     flow_notice: String,
@@ -207,6 +231,10 @@ struct Inner {
     health_summary: String,
     health_notice: String,
     health_running: bool,
+    /// 应用内日志查看器是否显示。
+    logs_visible: bool,
+    log_lines: Vec<String>,
+    logs_notice: String,
 }
 
 #[derive(Clone)]
@@ -239,6 +267,7 @@ impl App {
             selected_flow: None,
             pending_flow_delete: None,
             pending_flow_run: None,
+            pending_flow_input: None,
             pending_flow_import: None,
             flow_notice: String::new(),
             flows_expanded: false,
@@ -256,6 +285,9 @@ impl App {
             health_summary: String::new(),
             health_notice: String::new(),
             health_running: false,
+            logs_visible: false,
+            log_lines: Vec::new(),
+            logs_notice: String::new(),
         }));
 
         let sink_inner = inner.clone();
@@ -277,14 +309,21 @@ impl App {
     }
 
     fn download_client(&self) -> Result<Arc<DownloadClient>, DownloadError> {
+        let policy = self
+            .inner
+            .lock()
+            .map(|inner| inner.settings.download_retry_policy())
+            .unwrap_or_default();
         let mut slot = self
             .downloads
             .lock()
             .unwrap_or_else(|error| error.into_inner());
         if let Some(client) = slot.as_ref() {
+            client.set_retry_policy(policy);
             return Ok(client.clone());
         }
         let client = Arc::new(DownloadClient::new()?);
+        client.set_retry_policy(policy);
         *slot = Some(client.clone());
         Ok(client)
     }
@@ -383,12 +422,21 @@ impl App {
         ui.on_dialog_select_mirror(move |label| app.select_dialog_mirror(label.as_str()));
 
         let app = self.clone();
+        ui.on_dialog_select_manager(move |label| app.select_dialog_manager(label.as_str()));
+
+        let app = self.clone();
         ui.on_dialog_select_package(move |label| app.select_dialog_package(label.as_str()));
 
         let app = self.clone();
         ui.on_dialog_custom_url_edited(move |value| {
             app.dispatch(AppEvent::DialogCustomUrlEdited(value.to_string()));
             app.probe_custom_mirror(Duration::from_millis(450));
+        });
+
+        let app = self.clone();
+        ui.on_dialog_custom_version_source_edited(move |value| {
+            app.dispatch(AppEvent::DialogCustomVersionSourceEdited(value.to_string()));
+            app.reload_dialog_versions();
         });
 
         let app = self.clone();
@@ -460,6 +508,14 @@ impl App {
         });
 
         let app = self.clone();
+        ui.on_set_download_retry(move |retries, delay| {
+            app.dispatch(AppEvent::RetrySettingsChanged {
+                retries: retries.to_string(),
+                delay_ms: delay.to_string(),
+            });
+        });
+
+        let app = self.clone();
         ui.on_clear_cache(move || app.dispatch(AppEvent::ClearCache));
 
         let app = self.clone();
@@ -470,6 +526,29 @@ impl App {
 
         let app = self.clone();
         ui.on_health_fix(move |index| app.apply_health_fix(index));
+
+        let app = self.clone();
+        ui.on_task_health_check(move || {
+            if let Some(ui) = app.ui.upgrade() {
+                ui.set_page(2);
+            }
+            app.begin_health_check();
+        });
+
+        let app = self.clone();
+        ui.on_task_clear_cache(move || app.dispatch(AppEvent::ClearCache));
+
+        let app = self.clone();
+        ui.on_open_logs(move || app.open_logs());
+
+        let app = self.clone();
+        ui.on_close_logs(move || app.close_logs());
+
+        let app = self.clone();
+        ui.on_refresh_logs(move || app.refresh_logs());
+
+        let app = self.clone();
+        ui.on_pack_feedback(move || app.pack_feedback());
 
         let app = self.clone();
         ui.on_toggle_category(move |scope, title| {
@@ -519,6 +598,17 @@ impl App {
             let _ = std::fs::create_dir_all(&directory);
             app.open_directory_path(&directory.display().to_string());
         });
+
+        let app = self.clone();
+        ui.on_flow_input_edited(move |index, value| {
+            app.set_flow_input_value(index, value.as_str())
+        });
+
+        let app = self.clone();
+        ui.on_flow_input_confirm(move || app.confirm_flow_inputs());
+
+        let app = self.clone();
+        ui.on_flow_input_cancel(move || app.cancel_flow_inputs());
     }
 
     fn reload(&self) {
@@ -627,6 +717,17 @@ fn parse_mirror_order(value: &str) -> Vec<String> {
     order
 }
 
+/// 解析设置页输入的下载重试设置并规整到合法范围。
+fn parse_retry_settings(retries: &str, delay_ms: &str) -> (u32, u64) {
+    let retries = retries.trim().parse::<u32>().unwrap_or(3).min(10);
+    let delay_ms = delay_ms
+        .trim()
+        .parse::<u64>()
+        .unwrap_or(600)
+        .clamp(100, 10_000);
+    (retries, delay_ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -642,6 +743,14 @@ mod tests {
             ]
         );
         assert!(parse_mirror_order("  ").is_empty());
+    }
+
+    #[test]
+    fn parses_and_clamps_download_retry_settings() {
+        assert_eq!(parse_retry_settings(" 5 ", " 1200 "), (5, 1200));
+        assert_eq!(parse_retry_settings("99", "1"), (10, 100));
+        assert_eq!(parse_retry_settings("not-a-number", ""), (3, 600));
+        assert_eq!(parse_retry_settings("0", "999999"), (0, 10_000));
     }
 
     #[test]
@@ -687,8 +796,11 @@ mod tests {
             scope,
             mirror_id: tool.default_mirror().id,
             mirror_url: None,
+            version_base_url: None,
+            manager: None,
             version: None,
             download_url: Some("https://example.com/artifact".to_string()),
+            download_digests: Vec::new(),
             package_source: None,
             extensions: Vec::new(),
             addons: Vec::new(),
@@ -772,6 +884,16 @@ mod tests {
             resolve_recommended_action(RecommendedAction::Retry, true, true, false),
             None,
             "不可重试的任务不应给出推荐操作"
+        );
+        assert_eq!(
+            resolve_recommended_action(RecommendedAction::HealthCheck, false, false, false),
+            Some(RecommendedAction::HealthCheck),
+            "无重试能力的任务仍应推荐环境体检"
+        );
+        assert_eq!(
+            resolve_recommended_action(RecommendedAction::ClearCache, false, false, false),
+            Some(RecommendedAction::ClearCache),
+            "无重试能力的任务仍应推荐清理下载缓存"
         );
     }
 }

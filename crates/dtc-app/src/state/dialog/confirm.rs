@@ -38,7 +38,7 @@ impl App {
             return;
         }
 
-        let (steps, save_scope, save_sources) = {
+        let (steps, save_scope, save_sources, custom_version_source) = {
             let inner = self.inner.lock().expect("状态锁");
             let Some(pending) = inner.pending.as_ref() else {
                 return;
@@ -88,8 +88,13 @@ impl App {
                     scope: dependency_scope,
                     mirror_id: dependency.tool.default_mirror().id,
                     mirror_url: None,
+                    version_base_url: None,
+                    manager: None,
                     version: version_entry.map(|entry| entry.version.clone()),
                     download_url: version_entry.and_then(|entry| entry.download_url.clone()),
+                    download_digests: version_entry
+                        .map(|entry| entry.digests.clone())
+                        .unwrap_or_default(),
                     package_source: if configure_sources {
                         dependency.tool.default_package_source().cloned()
                     } else {
@@ -162,8 +167,11 @@ impl App {
                         scope: editor_scope,
                         mirror_id: editor.default_mirror().id,
                         mirror_url: None,
+                        version_base_url: None,
+                        manager: None,
                         version: None,
                         download_url: None,
+                        download_digests: Vec::new(),
                         package_source: if configure_sources {
                             editor.default_package_source().cloned()
                         } else {
@@ -209,13 +217,32 @@ impl App {
             } else {
                 None
             };
+            let version_base_url = if mirror_id == "custom" {
+                let value = pending.custom_version_source.trim();
+                (!value.is_empty()).then(|| value.to_string())
+            } else {
+                None
+            };
+            let manager = dialog_manager_choices(tool, scope)
+                .get(pending.manager_index)
+                .copied()
+                .filter(|kind| {
+                    tool.install_for(scope)
+                        .and_then(|action| action.manager_kind())
+                        != Some(*kind)
+                });
             steps.push(InstallStep {
                 tool: tool.clone(),
                 scope,
                 mirror_id,
                 mirror_url: custom_mirror_url,
+                version_base_url,
+                manager,
                 version: version_entry.map(|entry| entry.version.clone()),
                 download_url: version_entry.and_then(|entry| entry.download_url.clone()),
+                download_digests: version_entry
+                    .map(|entry| entry.digests.clone())
+                    .unwrap_or_default(),
                 package_source: package_source.clone(),
                 extensions,
                 addons,
@@ -235,12 +262,21 @@ impl App {
             } else {
                 None
             };
-            (steps, save_scope, save_sources)
+            (
+                steps,
+                save_scope,
+                save_sources,
+                Some((
+                    pending.tool_id.clone(),
+                    pending.custom_version_source.clone(),
+                )),
+            )
         };
 
         self.dispatch(AppEvent::DialogInstallConfirmed {
             scope: save_scope,
             configure_sources: save_sources,
+            custom_version_source,
         });
 
         self.spawn_install_steps(steps);
@@ -271,8 +307,11 @@ impl App {
                     scope,
                     mirror_id,
                     mirror_url,
+                    version_base_url,
+                    manager,
                     version,
                     download_url,
+                    download_digests,
                     package_source,
                     extensions,
                     addons,
@@ -295,14 +334,22 @@ impl App {
                             .lock()
                             .map(|inner| inner.settings.mirror_fallback_order.clone())
                             .unwrap_or_default();
+                        let retry_policy = inner
+                            .lock()
+                            .map(|inner| inner.settings.download_retry_policy())
+                            .unwrap_or_default();
                         let request = InstallRequest {
                             tool: &task_tool,
                             scope,
                             mirror_id,
                             mirror_url,
+                            version_base_url,
+                            manager,
                             mirror_order,
                             version,
                             download_url,
+                            download_digests,
+                            retry_policy,
                             package_source,
                             extensions,
                             editor: editor.as_ref(),
@@ -322,6 +369,7 @@ impl App {
                             tool_id: task_tool.id.clone(),
                             scope,
                             version: installed,
+                            manager,
                             info,
                         });
                         Ok(())

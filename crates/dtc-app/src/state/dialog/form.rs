@@ -42,6 +42,19 @@ pub(in crate::state) fn refresh_dialog(ui: &AppWindow, inner: &Arc<Mutex<Inner>>
             .collect(),
     ));
     ui.set_dialog_scope_index(pending.scope_index as i32);
+    let scope = pending
+        .scopes
+        .get(pending.scope_index)
+        .copied()
+        .unwrap_or(InstallScope::User);
+    let manager_choices = dialog_manager_choices(tool, scope);
+    ui.set_dialog_manager_visible(manager_choices.len() > 1);
+    ui.set_dialog_manager_labels(string_model(dialog_manager_labels(&manager_choices)));
+    ui.set_dialog_manager_index(
+        pending
+            .manager_index
+            .min(manager_choices.len().saturating_sub(1)) as i32,
+    );
 
     ui.set_dialog_allow_version(pending.support_version);
     ui.set_dialog_version_labels(string_model(version_labels(&pending.versions)));
@@ -59,6 +72,7 @@ pub(in crate::state) fn refresh_dialog(ui: &AppWindow, inner: &Arc<Mutex<Inner>>
     ui.set_dialog_mirror_index(pending.mirror_index as i32);
     ui.set_dialog_custom_visible(pending.is_custom_mirror());
     ui.set_dialog_custom_url(SharedString::from(pending.custom_url.clone()));
+    ui.set_dialog_custom_version_source(SharedString::from(pending.custom_version_source.clone()));
     ui.set_dialog_custom_error(SharedString::from(pending.custom_error.clone()));
     ui.set_dialog_custom_probe(SharedString::from(pending.custom_probe.clone()));
     ui.set_dialog_custom_probe_error(pending.custom_probe_error);
