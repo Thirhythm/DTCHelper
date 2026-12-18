@@ -589,6 +589,7 @@ mod tests {
             installed_only: false,
             sort_by_name: false,
             icons: HashMap::new(),
+            icons_requested: HashSet::new(),
             latest_versions: LatestVersions::new(),
             dialog_generation: 0,
             retry: HashMap::new(),

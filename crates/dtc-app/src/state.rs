@@ -188,6 +188,8 @@ struct Inner {
     sort_by_name: bool,
     /// 工具品牌图标 SVG 字节（磁盘缓存或网络下载结果）。
     icons: HashMap<String, Vec<u8>>,
+    /// 已排队或尝试过下载图标的工具 id，避免重复请求。
+    icons_requested: HashSet<String>,
     /// 在线最新版本（工具 id → 版本号），缺失时检测回退静态 fallback。
     latest_versions: LatestVersions,
     /// 安装对话框代次，避免上一次打开对话框的异步结果污染新对话框。
@@ -238,6 +240,7 @@ impl App {
             installed_only: false,
             sort_by_name: false,
             icons: HashMap::new(),
+            icons_requested: HashSet::new(),
             latest_versions: LatestVersions::new(),
             dialog_generation: 0,
             retry: HashMap::new(),
@@ -301,7 +304,6 @@ impl App {
         self.dispatch(AppEvent::FullRefresh);
         self.begin_health_check();
         self.begin_detection();
-        self.load_icons();
     }
 
     fn bind_callbacks(&self) {
@@ -326,10 +328,14 @@ impl App {
                 ui.set_page(1);
             }
             app.prefetch_version_lists();
+            app.load_icons(IconScope::All);
         });
 
         let app = self.clone();
-        ui.on_install_page_opened(move || app.prefetch_version_lists());
+        ui.on_install_page_opened(move || {
+            app.prefetch_version_lists();
+            app.load_icons(IconScope::All);
+        });
 
         let app = self.clone();
         ui.on_install_requested(move |id| app.open_install_dialog(id.as_str()));
@@ -516,7 +522,6 @@ impl App {
         }
         self.dispatch(AppEvent::RegistryReloaded);
         self.begin_detection();
-        self.load_icons();
     }
 
     fn begin_detection(&self) {
@@ -542,6 +547,8 @@ impl App {
 
             let _ = ToolDetector::detect_all_with_latest(&tools, &latest, Some(callback)).await;
             app.emit(AppEvent::DetectionFinished);
+            // 首页只展示已安装工具，先补齐它们的图标；其余图标等进入安装页再下载。
+            app.load_icons(IconScope::Installed);
             app.refresh_latest_versions();
         });
     }

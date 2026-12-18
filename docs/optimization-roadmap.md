@@ -23,7 +23,7 @@
 
 1. **“可升级”依赖静态 YAML**：已实现。`detection.rs` 优先使用在线最新版本比较；在线结果按工具 id + 镜像地址写入 `version_cache.json`（TTL 6 小时），过期或缺失时后台刷新，失败回退配置里的 `version.fallback`。
 2. **版本列表缓存与预取**：已实现。`version_cache.rs` 新增 `VersionListCache`（内存 + `version_list_cache.json`，TTL 6 小时），按「工具 id + 镜像 id + 规范化镜像地址」保存版本与下载地址；打开安装对话框、切换镜像、加载依赖版本列表时优先命中缓存，手动刷新仍绕过缓存重新请求并覆盖；进入安装页后后台分批（每批 4 个）预取带版本列表工具的默认镜像列表，已有新鲜缓存或预取进行中时跳过；应用内共享同一个 `DownloadClient`。
-3. **图标启动即下载**：启动时对未缓存工具批量发请求（当前 56 个）。建议延后到进入安装页或空闲时，或内嵌热门图标。
+3. **图标延迟加载**：已实现。启动时只读磁盘缓存，不再批量请求；检测完成后仅为已安装工具补齐图标，其余图标在进入安装页时按需分批（每批 4 个）下载并写回缓存，已排队或缓存的工具不重复请求。
 4. **工具列表搜索/筛选**：已实现。首页与安装页新增搜索栏（`components/search_bar.slint`），按名称、标识、描述与分类匹配；安装页支持「仅已安装」筛选与「按名称排序」，搜索时自动展开命中分类，无匹配时显示空状态提示。
 5. **多版本并存与切换**：`prune_versions` 强制只保留一个版本；对 JDK / Node / Python 用户，多版本 + 切换 `current` 联接是刚需，也能顺带支持“回滚到上一版本”。
 6. **环境体检**：已实现。`crates/dtc-core/src/health.rs` 检查 PATH 重复项与失效目录、受管目录中未被 `current` 引用的版本目录、断链/缺失的入口联接、残留的安装临时目录，以及指向不存在路径的用户环境变量；设置页「环境体检」展示结果，用户级问题可一键修复，系统级只报告不自动修改。
@@ -190,3 +190,10 @@
   - 后台线程只通过 `App::emit`（内部 `slint::invoke_from_event_loop`）投递事件，界面线程回调直接 `App::dispatch`。
 - **调用点收敛**：移除 `state.rs` 中的 `update_settings`、`refresh_all_sync`，`view.rs` 中的 `sync_columns`、`toggle_category`、`set_search_text`，`icons.rs` 中的 `insert_icon`，`versions.rs` 中的 `apply_latest_version`；所有 `slint::invoke_from_event_loop` 刷新与 `refresh_*` 直接调用都收敛到 `events.rs`。任务队列 sink、检测回调、版本/探测/图标/体检/安装/卸载/流程的后台任务改为产出事件；安装与卸载完成时的设置落盘和检测结果回写从后台线程移入归约，统一在界面线程生效。
 - **测试**：新增 `Refresh` 掩码、列表状态事件（搜索/折叠/筛选/排序/列数无变化跳过）、体检事件（重复启动短路、结果回写）与任务事件（快照更新、清理已完成）共 4 项测试；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace` 全部通过。
+
+## 十九、图标延迟加载（2026-12-18）
+
+- **取消启动即下载**：`crates/dtc-app/src/state.rs` 启动与重载时只调用 `load_cached_icons` 读取磁盘缓存，不再为全部工具发起网络请求。
+- **按范围加载**：`crates/dtc-app/src/state/icons.rs` 新增 `IconScope::Installed` 与 `IconScope::All`；检测完成后仅补齐已安装工具（安装记录或检测到外部安装），首页图标随首轮检测陆续出现；进入安装页（侧边栏「工具链安装」与首页「去安装」）时再补齐其余工具，沿用每批 4 个的并发限制。
+- **请求去重**：`Inner` 新增 `icons_requested`，记录已排队或尝试过的工具 id，重复进入安装页、或图标下载失败后不会反复发起请求；重载注册表时清空并重新按需加载。
+- **测试**：新增已安装范围筛选、跳过已缓存与已请求图标共 2 项单元测试；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace --tests` 全部通过。

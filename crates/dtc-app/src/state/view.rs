@@ -256,7 +256,7 @@ pub(super) fn tool_matches(tool: &ToolDefinition, query: &str) -> bool {
 }
 
 /// 本机已安装：本应用安装记录，或检测到外部安装。
-fn tool_installed(inner: &Inner, tool: &ToolDefinition) -> bool {
+pub(super) fn tool_installed(inner: &Inner, tool: &ToolDefinition) -> bool {
     if inner.settings.install_of(&tool.id).is_some() {
         return true;
     }
