@@ -1,0 +1,62 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  release:
+    name: 构建并发布 Windows 版本
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - name: 检出代码
+        uses: actions/checkout@v4
+
+      - name: 校验标签与版本号
+        id: version
+        shell: pwsh
+        env:
+          TAG: ${{ github.ref_name }}
+        run: |
+          $cargo = Get-Content Cargo.toml -Raw -Encoding UTF8
+          if ($cargo -notmatch '(?m)^version\s*=\s*"([^"]+)"') {
+            throw '无法从 Cargo.toml 解析版本号'
+          }
+          $version = $Matches[1]
+          if ($env:TAG -ne "v$version") {
+            throw "标签 $env:TAG 与 Cargo.toml 版本 v$version 不一致，请先更新版本号再打标签"
+          }
+          "version=$version" >> $env:GITHUB_OUTPUT
+
+      - name: 安装 Rust 工具链
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: 缓存 Rust 构建产物
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release
+
+      - name: 构建 Release 分发包
+        shell: pwsh
+        run: ./export.ps1 -OutputDir dist
+
+      - name: 创建 GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          name: DTCHelper ${{ github.ref_name }}
+          files: dist/DTCHelper-${{ steps.version.outputs.version }}-win64.zip
+          generate_release_notes: true
+          prerelease: ${{ contains(github.ref_name, '-') }}
+          fail_on_unmatched_files: true

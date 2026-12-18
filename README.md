@@ -104,6 +104,13 @@ cargo run -p dtc-core --bin dtc-verify -- health        # 环境体检（只读�
 
 CI（`.github/workflows/ci.yml`）在 Windows runner 上对 push 到 `main` 与所有 PR 执行 `fmt` → `clippy -D warnings` → `test`。
 
+发布（`.github/workflows/release.yml`）：推送形如 `v0.3.3` 的标签时，在 Windows runner 上校验标签与 `Cargo.toml` 版本号一致，调用 `export.ps1` 打包，并创建 GitHub Release 上传 `DTCHelper-<版本号>-win64.zip`。例如：
+
+```powershell
+git tag v0.3.3
+git push origin v0.3.3
+```
+
 每次更改项目后都应提交并推送代码。
 
 测试文件：
