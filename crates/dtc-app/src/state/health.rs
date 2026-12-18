@@ -5,34 +5,23 @@ use super::*;
 impl App {
     /// 在后台线程执行体检，结果回写界面。
     pub(super) fn begin_health_check(&self) {
+        if self
+            .inner
+            .lock()
+            .map(|inner| inner.health_running)
+            .unwrap_or(true)
         {
-            let Ok(mut inner) = self.inner.lock() else {
-                return;
-            };
-            if inner.health_running {
-                return;
-            }
-            inner.health_running = true;
-            inner.health_notice.clear();
+            return;
         }
-        if let Some(ui) = self.ui.upgrade() {
-            refresh_health(&ui, &self.inner);
-        }
+        self.dispatch(AppEvent::HealthStarted);
 
         let app = self.clone();
         self.runtime.spawn(async move {
             let report = dtc_core::health::check();
-            if let Ok(mut inner) = app.inner.lock() {
-                inner.health_summary = report.summary();
-                inner.health_issues = report.issues;
-                inner.health_running = false;
-            }
-            let inner = app.inner.clone();
-            let ui = app.ui.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = ui.upgrade() {
-                    refresh_health(&ui, &inner);
-                }
+            app.emit(AppEvent::HealthFinished {
+                summary: report.summary(),
+                issues: report.issues,
+                notice: None,
             });
         });
     }
@@ -43,6 +32,9 @@ impl App {
             let Ok(inner) = self.inner.lock() else {
                 return;
             };
+            if inner.health_running {
+                return;
+            }
             inner
                 .health_issues
                 .get(index.max(0) as usize)
@@ -51,19 +43,7 @@ impl App {
         let Some(fix) = fix else {
             return;
         };
-        {
-            let Ok(mut inner) = self.inner.lock() else {
-                return;
-            };
-            if inner.health_running {
-                return;
-            }
-            inner.health_running = true;
-            inner.health_notice.clear();
-        }
-        if let Some(ui) = self.ui.upgrade() {
-            refresh_health(&ui, &self.inner);
-        }
+        self.dispatch(AppEvent::HealthStarted);
 
         let app = self.clone();
         self.runtime.spawn(async move {
@@ -72,18 +52,10 @@ impl App {
                 Err(error) => format!("处理失败：{error}"),
             };
             let report = dtc_core::health::check();
-            if let Ok(mut inner) = app.inner.lock() {
-                inner.health_summary = report.summary();
-                inner.health_issues = report.issues;
-                inner.health_running = false;
-                inner.health_notice = notice;
-            }
-            let inner = app.inner.clone();
-            let ui = app.ui.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = ui.upgrade() {
-                    refresh_health(&ui, &inner);
-                }
+            app.emit(AppEvent::HealthFinished {
+                summary: report.summary(),
+                issues: report.issues,
+                notice: Some(notice),
             });
         });
     }

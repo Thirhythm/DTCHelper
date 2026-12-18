@@ -67,7 +67,7 @@ impl App {
             }
             pending.version_request
         };
-        self.refresh_dialog();
+        self.dispatch(AppEvent::DialogChanged);
         if custom_empty || had_cache {
             return;
         }
@@ -99,22 +99,12 @@ impl App {
                 }
                 Err(_) => Vec::new(),
             };
-            if let Ok(mut inner) = app.inner.lock() {
-                if let Some(pending) = inner.pending.as_mut() {
-                    if pending.generation == generation && pending.version_request == request_id {
-                        pending.versions_loading = false;
-                        pending.version_index = 0;
-                        pending.version_error = if entries.is_empty() && has_version_list {
-                            "无法获取版本列表".to_string()
-                        } else {
-                            String::new()
-                        };
-                        pending.versions = entries;
-                    }
-                }
-            }
-            let ui_app = app.clone();
-            let _ = slint::invoke_from_event_loop(move || ui_app.refresh_dialog());
+            app.emit(AppEvent::MainVersionsLoaded {
+                generation,
+                request: request_id,
+                entries,
+                has_version_list,
+            });
         });
     }
 
@@ -152,7 +142,7 @@ impl App {
             }
         };
         let Some((tool, mirror, generation)) = job else {
-            self.refresh_dialog();
+            self.dispatch(AppEvent::DialogChanged);
             return;
         };
 
@@ -172,25 +162,12 @@ impl App {
                 }
                 Err(_) => Vec::new(),
             };
-            if let Ok(mut inner) = app.inner.lock() {
-                if let Some(pending) = inner.pending.as_mut() {
-                    if pending.generation != generation {
-                        return;
-                    }
-                    if let Some(dependency) = pending.dependencies.get_mut(index) {
-                        dependency.loading = false;
-                        dependency.version_index = 0;
-                        dependency.error = if entries.is_empty() && has_version_list {
-                            "无法获取版本列表".to_string()
-                        } else {
-                            String::new()
-                        };
-                        dependency.versions = entries;
-                    }
-                }
-            }
-            let ui_app = app.clone();
-            let _ = slint::invoke_from_event_loop(move || ui_app.refresh_dialog());
+            app.emit(AppEvent::DependencyVersionsLoaded {
+                generation,
+                index,
+                entries,
+                has_version_list,
+            });
         });
     }
 }

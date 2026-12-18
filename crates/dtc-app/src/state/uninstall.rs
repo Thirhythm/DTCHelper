@@ -100,16 +100,16 @@ impl App {
 
         let app = self.clone();
         self.runtime.spawn(async move {
-            let inner = app.inner.clone();
             let title = format!("卸载 {}（{}）", tool.name, scope_name(scope));
-            let tool_for_task = tool.clone();
+            let task_tool = tool.clone();
+            let client_app = app.clone();
 
             let (_status, _snapshot) = app
                 .queue
                 .run(&task_id, &title, move |context| async move {
                     UninstallService::uninstall(
                         UninstallRequest {
-                            tool: &tool_for_task,
+                            tool: &task_tool,
                             scope,
                             version: version.clone(),
                         },
@@ -117,35 +117,19 @@ impl App {
                     )
                     .await?;
 
-                    let latest = inner
+                    let latest = client_app
+                        .inner
                         .lock()
                         .map(|guard| guard.latest_versions.clone())
                         .unwrap_or_default();
-                    let info = ToolDetector::detect_with_latest(&tool_for_task, &latest).await;
-                    if let Ok(mut inner) = inner.lock() {
-                        inner.settings.remove_install(&tool_for_task.id);
-                        let _ = inner.settings.save(&DataPaths::settings_file());
-                        match inner
-                            .infos
-                            .iter_mut()
-                            .find(|item| item.tool.id == tool_for_task.id)
-                        {
-                            Some(item) => *item = info,
-                            None => inner.infos.push(info),
-                        }
-                    }
+                    let info = ToolDetector::detect_with_latest(&task_tool, &latest).await;
+                    client_app.emit(AppEvent::ToolUninstalled {
+                        tool_id: task_tool.id.clone(),
+                        info,
+                    });
                     Ok(())
                 })
                 .await;
-
-            let inner = app.inner.clone();
-            let ui = app.ui.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = ui.upgrade() {
-                    refresh_rows(&ui, &inner);
-                    refresh_tasks(&ui, &inner);
-                }
-            });
         });
     }
 }

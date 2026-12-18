@@ -2,7 +2,6 @@
 
 use super::*;
 
-use dtc_core::detection::apply_latest_versions;
 use dtc_core::version_cache::{cache_key, list_cache_key, list_versions_cached, resolve_cached};
 
 /// 并发解析的批大小，避免同时向版本源发起过多请求。
@@ -62,15 +61,15 @@ impl App {
                 }));
                 if batch.len() >= LATEST_BATCH {
                     for handle in batch.drain(..) {
-                        if let Ok(Some((id, version))) = handle.await {
-                            app.apply_latest_version(id, version);
+                        if let Ok(Some((tool_id, version))) = handle.await {
+                            app.emit(AppEvent::LatestVersion { tool_id, version });
                         }
                     }
                 }
             }
             for handle in batch {
-                if let Ok(Some((id, version))) = handle.await {
-                    app.apply_latest_version(id, version);
+                if let Ok(Some((tool_id, version))) = handle.await {
+                    app.emit(AppEvent::LatestVersion { tool_id, version });
                 }
             }
         });
@@ -135,36 +134,6 @@ impl App {
                 let _ = handle.await;
             }
             running.store(false, Ordering::SeqCst);
-        });
-    }
-
-    fn apply_latest_version(&self, tool_id: String, version: String) {
-        let changed = {
-            let Ok(mut inner) = self.inner.lock() else {
-                return;
-            };
-            if inner.latest_versions.get(&tool_id) == Some(&version) {
-                false
-            } else {
-                let Inner {
-                    infos,
-                    latest_versions,
-                    ..
-                } = &mut *inner;
-                latest_versions.insert(tool_id, version);
-                apply_latest_versions(infos, latest_versions);
-                true
-            }
-        };
-        if !changed {
-            return;
-        }
-        let inner = self.inner.clone();
-        let ui = self.ui.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            if let Some(ui) = ui.upgrade() {
-                refresh_rows(&ui, &inner);
-            }
         });
     }
 }

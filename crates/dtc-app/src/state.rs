@@ -28,6 +28,7 @@ use dtc_ui::{
 use slint::{ModelRc, SharedString, VecModel, Weak};
 
 mod dialog;
+mod events;
 mod flows;
 mod health;
 mod icons;
@@ -37,6 +38,7 @@ mod versions;
 mod view;
 
 use dialog::*;
+use events::*;
 use flows::*;
 use health::*;
 use icons::*;
@@ -248,20 +250,7 @@ impl App {
         let sink_inner = inner.clone();
         let sink_ui = ui.clone();
         let sink: dtc_core::tasks::EventSink = Arc::new(move |snapshot: TaskSnapshot| {
-            if let Ok(mut inner) = sink_inner.lock() {
-                match inner.tasks.iter_mut().find(|item| item.id == snapshot.id) {
-                    Some(item) => *item = snapshot.clone(),
-                    None => inner.tasks.push(snapshot.clone()),
-                }
-            }
-            let inner = sink_inner.clone();
-            let ui = sink_ui.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = ui.upgrade() {
-                    refresh_tasks(&ui, &inner);
-                    refresh_rows(&ui, &inner);
-                }
-            });
+            emit_event(&sink_ui, &sink_inner, AppEvent::TaskUpdated(snapshot));
         });
 
         Self {
@@ -306,10 +295,10 @@ impl App {
         if let Some(ui) = self.ui.upgrade() {
             let width = ui.get_viewport_width();
             if width > 0.0 {
-                self.sync_columns(width);
+                self.dispatch(AppEvent::ViewportResized(width));
             }
         }
-        self.refresh_all_sync();
+        self.dispatch(AppEvent::FullRefresh);
         self.begin_health_check();
         self.begin_detection();
         self.load_icons();
@@ -328,7 +317,7 @@ impl App {
             let Some(ui) = app.ui.upgrade() else {
                 return;
             };
-            app.sync_columns(ui.get_viewport_width());
+            app.dispatch(AppEvent::ViewportResized(ui.get_viewport_width()));
         });
 
         let app = self.clone();
@@ -352,14 +341,7 @@ impl App {
         ui.on_uninstall_requested(move |id| app.open_uninstall_confirm(id.as_str()));
 
         let app = self.clone();
-        ui.on_dialog_cancel(move || {
-            if let Some(ui) = app.ui.upgrade() {
-                ui.set_dialog_visible(false);
-            }
-            if let Ok(mut inner) = app.inner.lock() {
-                inner.pending = None;
-            }
-        });
+        ui.on_dialog_cancel(move || app.dispatch(AppEvent::DialogClosed));
 
         let app = self.clone();
         ui.on_dialog_confirm(move || app.confirm_install());
@@ -372,22 +354,12 @@ impl App {
 
         let app = self.clone();
         ui.on_dialog_select_scope(move |index| {
-            if let Ok(mut inner) = app.inner.lock() {
-                if let Some(pending) = inner.pending.as_mut() {
-                    pending.scope_index = index.max(0) as usize;
-                }
-            }
-            app.refresh_dialog();
+            app.dispatch(AppEvent::DialogSelectScope(index.max(0) as usize));
         });
 
         let app = self.clone();
         ui.on_dialog_select_version(move |label| {
-            if let Ok(mut inner) = app.inner.lock() {
-                if let Some(pending) = inner.pending.as_mut() {
-                    pending.version_index = version_label_index(&label, &pending.versions);
-                }
-            }
-            app.refresh_dialog();
+            app.dispatch(AppEvent::DialogSelectVersion(label.to_string()));
         });
 
         let app = self.clone();
@@ -401,15 +373,7 @@ impl App {
 
         let app = self.clone();
         ui.on_dialog_custom_url_edited(move |value| {
-            if let Ok(mut inner) = app.inner.lock() {
-                if let Some(pending) = inner.pending.as_mut() {
-                    pending.custom_url = value.to_string();
-                    pending.custom_error.clear();
-                }
-            }
-            if let Some(ui) = app.ui.upgrade() {
-                ui.set_dialog_custom_error(SharedString::default());
-            }
+            app.dispatch(AppEvent::DialogCustomUrlEdited(value.to_string()));
             app.probe_custom_mirror(Duration::from_millis(450));
         });
 
@@ -462,60 +426,25 @@ impl App {
         ui.on_cancel_task(move |id| app.cancel_task(id.as_str()));
 
         let app = self.clone();
-        ui.on_select_task(move |id| {
-            if let Ok(mut inner) = app.inner.lock() {
-                inner.selected_task = Some(id.to_string());
-            }
-            if let Some(ui) = app.ui.upgrade() {
-                refresh_tasks(&ui, &app.inner);
-            }
-        });
+        ui.on_select_task(move |id| app.dispatch(AppEvent::SelectTask(id.to_string())));
 
         let app = self.clone();
         ui.on_retry_task(move |id, mode| app.retry_task(id.as_str(), mode));
 
         let app = self.clone();
-        ui.on_clear_finished(move || {
-            if let Ok(mut inner) = app.inner.lock() {
-                let removed: Vec<String> = inner
-                    .tasks
-                    .iter()
-                    .filter(|task| !matches!(task.status, TaskStatus::Queued | TaskStatus::Running))
-                    .map(|task| task.id.clone())
-                    .collect();
-                inner
-                    .tasks
-                    .retain(|task| matches!(task.status, TaskStatus::Queued | TaskStatus::Running));
-                for id in removed {
-                    inner.retry.remove(&id);
-                }
-            }
-            if let Some(ui) = app.ui.upgrade() {
-                refresh_tasks(&ui, &app.inner);
-            }
-        });
+        ui.on_clear_finished(move || app.dispatch(AppEvent::TasksCleared));
 
         let app = self.clone();
-        ui.on_set_auto_clear(move |enabled| {
-            app.update_settings(|settings| settings.auto_clear_download_cache = enabled);
-        });
+        ui.on_set_auto_clear(move |enabled| app.dispatch(AppEvent::AutoClearChanged(enabled)));
 
         let app = self.clone();
         ui.on_set_mirror_order(move |value| {
             let order = parse_mirror_order(value.as_str());
-            app.update_settings(|settings| settings.mirror_fallback_order = order);
+            app.dispatch(AppEvent::MirrorOrderChanged(order));
         });
 
         let app = self.clone();
-        ui.on_clear_cache(move || {
-            let _ = DataPaths::clear_downloads_cache();
-            if let Ok(mut inner) = app.inner.lock() {
-                inner.cache_size = 0;
-            }
-            if let Some(ui) = app.ui.upgrade() {
-                refresh_settings(&ui, &app.inner);
-            }
-        });
+        ui.on_clear_cache(move || app.dispatch(AppEvent::ClearCache));
 
         let app = self.clone();
         ui.on_open_path(move |path| app.open_directory_path(&path));
@@ -527,48 +456,34 @@ impl App {
         ui.on_health_fix(move |index| app.apply_health_fix(index));
 
         let app = self.clone();
-        ui.on_toggle_category(move |scope, title| app.toggle_category(scope, title.as_str()));
+        ui.on_toggle_category(move |scope, title| {
+            app.dispatch(AppEvent::ToggleCategory {
+                scope,
+                title: title.to_string(),
+            })
+        });
 
         let app = self.clone();
-        ui.on_search_edited(move |value| app.set_search_text(value.as_str()));
+        ui.on_search_edited(move |value| app.dispatch(AppEvent::SearchChanged(value.to_string())));
 
         let app = self.clone();
         ui.on_search_cleared(move || {
             if let Some(ui) = app.ui.upgrade() {
                 ui.set_search_text(SharedString::default());
             }
-            app.set_search_text("");
+            app.dispatch(AppEvent::SearchChanged(String::new()));
         });
 
         let app = self.clone();
         ui.on_toggle_installed_only(move |checked| {
-            if let Ok(mut inner) = app.inner.lock() {
-                inner.installed_only = checked;
-            }
-            if let Some(ui) = app.ui.upgrade() {
-                refresh_rows(&ui, &app.inner);
-            }
+            app.dispatch(AppEvent::ToggleInstalledOnly(checked))
         });
 
         let app = self.clone();
-        ui.on_toggle_sort_by_name(move |checked| {
-            if let Ok(mut inner) = app.inner.lock() {
-                inner.sort_by_name = checked;
-            }
-            if let Some(ui) = app.ui.upgrade() {
-                refresh_rows(&ui, &app.inner);
-            }
-        });
+        ui.on_toggle_sort_by_name(move |checked| app.dispatch(AppEvent::ToggleSortByName(checked)));
 
         let app = self.clone();
-        ui.on_toggle_flows(move || {
-            if let Ok(mut inner) = app.inner.lock() {
-                inner.flows_expanded = !inner.flows_expanded;
-            }
-            if let Some(ui) = app.ui.upgrade() {
-                refresh_rows(&ui, &app.inner);
-            }
-        });
+        ui.on_toggle_flows(move || app.dispatch(AppEvent::ToggleFlows));
 
         let app = self.clone();
         ui.on_select_flow(move |id| app.select_flow(id.as_str()));
@@ -590,29 +505,6 @@ impl App {
         });
     }
 
-    fn update_settings(&self, change: impl FnOnce(&mut Settings)) {
-        if let Ok(mut inner) = self.inner.lock() {
-            change(&mut inner.settings);
-            let _ = inner.settings.save(&DataPaths::settings_file());
-        }
-        if let Some(ui) = self.ui.upgrade() {
-            refresh_settings(&ui, &self.inner);
-            refresh_rows(&ui, &self.inner);
-        }
-    }
-
-    fn refresh_all_sync(&self) {
-        if let Some(ui) = self.ui.upgrade() {
-            apply_theme(&ui);
-            refresh_settings(&ui, &self.inner);
-            refresh_rows(&ui, &self.inner);
-            refresh_tasks(&ui, &self.inner);
-            ui.set_issues_text(issues_text(&self.inner));
-            refresh_flows(&ui, &self.inner);
-            refresh_health(&ui, &self.inner);
-        }
-    }
-
     fn reload(&self) {
         {
             let mut inner = self.inner.lock().expect("状态锁");
@@ -622,24 +514,17 @@ impl App {
             inner.latest_versions = self.version_cache.fresh_latest_map(inner.registry.tools());
             load_cached_icons(&mut inner);
         }
-        if let Some(ui) = self.ui.upgrade() {
-            ui.set_issues_text(issues_text(&self.inner));
-            refresh_rows(&ui, &self.inner);
-        }
+        self.dispatch(AppEvent::RegistryReloaded);
         self.begin_detection();
         self.load_icons();
     }
 
     fn begin_detection(&self) {
         let app = self.clone();
-        let ui = self.ui.clone();
-        {
-            let mut inner = self.inner.lock().expect("状态锁");
+        if let Ok(mut inner) = self.inner.lock() {
             inner.infos.clear();
         }
-        if let Some(ui) = ui.upgrade() {
-            refresh_rows(&ui, &self.inner);
-        }
+        self.dispatch(AppEvent::RowsChanged);
 
         self.runtime.spawn(async move {
             let (tools, latest): (Vec<ToolDefinition>, LatestVersions) = {
@@ -652,33 +537,11 @@ impl App {
 
             let callback_app = app.clone();
             let callback: DetectCallback = Arc::new(move |info: ToolchainInfo| {
-                if let Ok(mut inner) = callback_app.inner.lock() {
-                    match inner
-                        .infos
-                        .iter_mut()
-                        .find(|item| item.tool.id == info.tool.id)
-                    {
-                        Some(item) => *item = info.clone(),
-                        None => inner.infos.push(info.clone()),
-                    }
-                }
-                let inner = callback_app.inner.clone();
-                let ui = callback_app.ui.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = ui.upgrade() {
-                        refresh_rows(&ui, &inner);
-                    }
-                });
+                callback_app.emit(AppEvent::ToolDetected(info));
             });
 
             let _ = ToolDetector::detect_all_with_latest(&tools, &latest, Some(callback)).await;
-            let inner = app.inner.clone();
-            let ui = app.ui.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = ui.upgrade() {
-                    refresh_rows(&ui, &inner);
-                }
-            });
+            app.emit(AppEvent::DetectionFinished);
             app.refresh_latest_versions();
         });
     }

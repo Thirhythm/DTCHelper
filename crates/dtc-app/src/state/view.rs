@@ -13,58 +13,6 @@ struct RowModels {
     install: ModelRc<ListRow>,
 }
 
-impl App {
-    /// 按窗口宽度计算每行卡片列数；列数变化时重排列数据。
-    pub(super) fn sync_columns(&self, width: f32) {
-        let columns = column_count(width);
-        let changed = {
-            let Ok(mut inner) = self.inner.lock() else {
-                return;
-            };
-            if inner.columns == columns {
-                false
-            } else {
-                inner.columns = columns;
-                true
-            }
-        };
-        if !changed {
-            return;
-        }
-        if let Some(ui) = self.ui.upgrade() {
-            ui.set_columns(columns as i32);
-            refresh_rows(&ui, &self.inner);
-        }
-    }
-
-    /// 折叠/展开工具分类；首页与安装页各自记忆折叠状态。
-    pub(super) fn toggle_category(&self, scope: i32, title: &str) {
-        if let Ok(mut inner) = self.inner.lock() {
-            let set = if scope == 0 {
-                &mut inner.home_collapsed
-            } else {
-                &mut inner.install_collapsed
-            };
-            if !set.remove(title) {
-                set.insert(title.to_string());
-            }
-        }
-        if let Some(ui) = self.ui.upgrade() {
-            refresh_rows(&ui, &self.inner);
-        }
-    }
-
-    /// 更新搜索关键词并重建列表；关键词会去掉首尾空白。
-    pub(super) fn set_search_text(&self, value: &str) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.search_text = value.trim().to_string();
-        }
-        if let Some(ui) = self.ui.upgrade() {
-            refresh_rows(&ui, &self.inner);
-        }
-    }
-}
-
 pub(super) fn apply_theme(ui: &AppWindow) {
     let dark = dtc_core::win::theme::is_dark_mode();
     ui.set_dark_mode(dark);
@@ -117,6 +65,7 @@ pub(super) fn refresh_rows(ui: &AppWindow, inner: &Arc<Mutex<Inner>>) {
     let Ok(inner) = inner.lock() else {
         return;
     };
+    ui.set_columns(inner.columns as i32);
     let install_rows = build_rows(&inner, false);
     let home_rows = build_rows(&inner, true);
     ui.set_home_empty(home_rows.is_empty());

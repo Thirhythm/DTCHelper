@@ -4,13 +4,7 @@ use super::*;
 
 impl App {
     pub(super) fn select_flow(&self, id: &str) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.selected_flow = Some(id.to_string());
-            inner.flow_notice.clear();
-        }
-        if let Some(ui) = self.ui.upgrade() {
-            refresh_flows(&ui, &self.inner);
-        }
+        self.dispatch(AppEvent::SelectFlow(id.to_string()));
     }
 
     pub(super) fn selected_flow(&self) -> Option<FlowConfig> {
@@ -55,14 +49,6 @@ impl App {
                     engine.run(&flow_for_task, &context).await
                 })
                 .await;
-
-            let inner = app.inner.clone();
-            let ui = app.ui.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = ui.upgrade() {
-                    refresh_tasks(&ui, &inner);
-                }
-            });
         });
     }
 
@@ -76,20 +62,10 @@ impl App {
 
         match flow::import_flow(&path, &DataPaths::flows_dir()) {
             Ok(flow) => {
-                if let Ok(mut inner) = self.inner.lock() {
-                    inner.flow_notice.clear();
-                    inner.selected_flow = Some(flow.id);
-                }
+                self.dispatch(AppEvent::SelectFlow(flow.id));
                 self.reload_flows();
             }
-            Err(error) => {
-                if let Ok(mut inner) = self.inner.lock() {
-                    inner.flow_notice = error;
-                }
-                if let Some(ui) = self.ui.upgrade() {
-                    refresh_flows(&ui, &self.inner);
-                }
-            }
+            Err(error) => self.dispatch(AppEvent::FlowNotice(error)),
         }
     }
 
@@ -143,9 +119,7 @@ impl App {
                 inner.selected_flow = None;
             }
         }
-        if let Some(ui) = self.ui.upgrade() {
-            refresh_flows(&ui, &self.inner);
-        }
+        self.dispatch(AppEvent::FlowsChanged);
     }
 }
 

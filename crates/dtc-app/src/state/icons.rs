@@ -56,31 +56,15 @@ impl App {
                 if batch.len() >= 4 {
                     for handle in batch.drain(..) {
                         if let Ok(Some((id, bytes))) = handle.await {
-                            app.insert_icon(id, bytes);
+                            app.emit(AppEvent::IconLoaded { id, bytes });
                         }
                     }
                 }
             }
             for handle in batch {
                 if let Ok(Some((id, bytes))) = handle.await {
-                    app.insert_icon(id, bytes);
+                    app.emit(AppEvent::IconLoaded { id, bytes });
                 }
-            }
-        });
-    }
-
-    pub(super) fn insert_icon(&self, id: String, bytes: Vec<u8>) {
-        if let Ok(mut inner) = self.inner.lock() {
-            inner.icons.insert(id.clone(), bytes);
-        }
-        let inner = self.inner.clone();
-        let ui = self.ui.clone();
-        let _ = slint::invoke_from_event_loop(move || {
-            ICON_CACHE.with(|cache| {
-                cache.borrow_mut().remove(&id);
-            });
-            if let Some(ui) = ui.upgrade() {
-                refresh_rows(&ui, &inner);
             }
         });
     }

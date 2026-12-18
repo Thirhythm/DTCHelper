@@ -31,7 +31,7 @@
 ## 三、架构与工程
 
 1. **拆分巨型文件**：已拆分。`crates/dtc-app/src/state.rs` 从约 95 KB 降到约 22 KB，仅保留类型、启动、回调绑定与公共骨架；其余逻辑拆入 `state/dialog/`（安装对话框，按入口交互、表单刷新、版本加载、确认编排拆分）、`state/view.rs`（列表/设置模型）、`state/tasks.rs`（任务与重试）、`state/flows.rs`、`state/uninstall.rs`、`state/icons.rs`。Slint 侧 `app.slint` 从约 2100 行降到约 690 行，抽出了 `components/` 下的 `models`、`icons`、`widgets`、`tool_list`、`settings_page`、`install_dialog`、`task_center`、`confirm_dialog`。`dialog` 已按同类逻辑再拆一层，后续可继续收敛 `Inner + Mutex` 数据流。
-2. **数据流改造**：当前是 `Inner + Mutex + 多个 refresh_*` 手工同步；可引入 `AppEvent` 枚举 + 单向数据流，把“业务结果 → UI 状态”的刷新收敛到一处。
+2. **数据流改造**：已实现。新增 `crates/dtc-app/src/state/events.rs`，定义 `AppEvent` 枚举与 `Refresh` 区域位标记；后台业务结果（任务快照、检测结果、版本列表、镜像探测、体检、安装/卸载完成、最新版本、图标）统一经 `emit_event` 投递，界面状态变更统一经 `App::dispatch` 进入；`apply_event` 是唯一的状态归约入口，`refresh_ui` 按事件返回的刷新掩码集中调用各 `refresh_*`，其他模块不再手工组合刷新调用。
 3. **CI 与质量门禁**：已新增 `rustfmt.toml` 与 `.github/workflows/ci.yml`（Windows runner，`fmt --check` → `clippy -D warnings` → `test`），并修复了全仓库 clippy 告警、统一了格式。后续可再加 `cargo-deny` / `cargo-audit`，并让 `export.ps1` 在 tag 触发时自动产出 Release。
 4. **测试韧性**：已实现。`toolchain_assets.rs` 不再硬编码内置工具数量，改为统计 `assets/toolchains` 目录中的 YAML 文件并校验来源路径存在；`flow_layer.rs` 不再硬编码内置流程数量；新增 `crates/dtc-core/tests/fixtures/` 录制的 HTML/JSON/TOML 离线快照测试，覆盖 JSON、目录列表（含探测）、textRegex、GitHub Release、JSON Index 两级索引，以及缺失录制时回退 `version.fallback`。
 5. **配置解析覆盖**：已实现。补充校验文件解析测试（GNU 两空格 / `*` 前缀、BSD、单哈希、注释与 CRLF、完整路径匹配）与 `artifacts.*.sha256` / `checksums` 字段解析及缺字段报错专项测试。
@@ -180,3 +180,13 @@
   - `win/hash.rs` 新增 `is_sha256` 与校验文件解析测试，使用 `tests/fixtures/hash/SHASUMS256.txt` 录制样本验证 GNU 两空格、`*` 前缀、BSD 格式、完整路径匹配与缺失文件，并覆盖注释、CRLF、纯哈希文件与非法输入；
   - `toolchain_assets.rs` 新增 `artifacts.user.sha256` / `checksums.url` / `checksums.file` 解析测试，以及 `checksums` 缺少 `url`、安装包缺少 `fileName`/`url` 的中文报错断言。
 - **校验**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace --tests` 全部通过。
+
+## 十八、AppEvent 单向数据流（2026-12-18）
+
+- **事件与归约**：新增 `crates/dtc-app/src/state/events.rs`：
+  - `AppEvent` 覆盖两类来源：后台业务结果（`TaskUpdated`、`ToolDetected`、`DetectionFinished`、`LatestVersion`、`IconLoaded`、`MainVersionsLoaded`、`DependencyVersionsLoaded`、`CustomProbeFinished`、`HealthFinished`、`ToolInstalled`、`ToolUninstalled`、`InstallStepFinished`、`InstallBatchFinished`）与界面意图（搜索/筛选/排序、折叠、任务选择与清理、设置保存、缓存清理、流程选择/提示、体检启动、对话框选择与确认等）；
+  - `apply_event` 是唯一的状态归约入口，异步结果在此校验代次/请求序号并写入 `Inner`，返回 `Refresh` 位掩码；
+  - `refresh_ui` 按 `Theme / Issues / Settings / Rows / Tasks / Flows / Health / Dialog / CustomProbe` 固定顺序刷新受影响区域；
+  - 后台线程只通过 `App::emit`（内部 `slint::invoke_from_event_loop`）投递事件，界面线程回调直接 `App::dispatch`。
+- **调用点收敛**：移除 `state.rs` 中的 `update_settings`、`refresh_all_sync`，`view.rs` 中的 `sync_columns`、`toggle_category`、`set_search_text`，`icons.rs` 中的 `insert_icon`，`versions.rs` 中的 `apply_latest_version`；所有 `slint::invoke_from_event_loop` 刷新与 `refresh_*` 直接调用都收敛到 `events.rs`。任务队列 sink、检测回调、版本/探测/图标/体检/安装/卸载/流程的后台任务改为产出事件；安装与卸载完成时的设置落盘和检测结果回写从后台线程移入归约，统一在界面线程生效。
+- **测试**：新增 `Refresh` 掩码、列表状态事件（搜索/折叠/筛选/排序/列数无变化跳过）、体检事件（重复启动短路、结果回写）与任务事件（快照更新、清理已完成）共 4 项测试；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace` 全部通过。

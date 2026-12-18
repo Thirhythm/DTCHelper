@@ -5,7 +5,7 @@ mod form;
 mod versions;
 
 use super::*;
-use form::*;
+pub(super) use form::*;
 
 impl App {
     pub(super) fn open_install_dialog(&self, tool_id: &str) {
@@ -217,7 +217,7 @@ impl App {
         if let Some(ui) = self.ui.upgrade() {
             ui.set_dialog_desktop_checked(desktop_visible);
         }
-        self.refresh_dialog();
+        self.dispatch(AppEvent::DialogChanged);
         self.reload_dialog_versions();
         for index in 0..dependency_count {
             self.load_dependency_versions(index);
@@ -245,7 +245,7 @@ impl App {
                 pending.step_index = next.clamp(0, last) as usize;
             }
         }
-        self.refresh_dialog();
+        self.dispatch(AppEvent::DialogChanged);
     }
 
     /// 切换下载源；自定义源需要输入地址后再拉取版本列表。
@@ -270,7 +270,7 @@ impl App {
         if reload && !custom_empty {
             self.reload_dialog_versions();
         } else {
-            self.refresh_dialog();
+            self.dispatch(AppEvent::DialogChanged);
         }
         self.probe_custom_mirror(Duration::ZERO);
     }
@@ -299,7 +299,7 @@ impl App {
                 Some((tool_id, base_url, generation, request))
             }
         };
-        self.sync_custom_probe();
+        self.dispatch(AppEvent::CustomProbeChanged);
         let Some((tool_id, base_url, generation, request)) = plan else {
             return;
         };
@@ -340,25 +340,12 @@ impl App {
                 Ok(status) => (format!("地址不可用（HTTP {status}）"), true),
                 Err(error) => (format!("无法连接：{error}"), true),
             };
-            let applied = if let Ok(mut inner) = app.inner.lock() {
-                match inner.pending.as_mut() {
-                    Some(pending)
-                        if pending.generation == generation
-                            && pending.custom_probe_request == request =>
-                    {
-                        pending.custom_probe = message;
-                        pending.custom_probe_error = is_error;
-                        true
-                    }
-                    _ => false,
-                }
-            } else {
-                false
-            };
-            if applied {
-                let ui_app = app.clone();
-                let _ = slint::invoke_from_event_loop(move || ui_app.sync_custom_probe());
-            }
+            app.emit(AppEvent::CustomProbeFinished {
+                generation,
+                request,
+                message,
+                is_error,
+            });
         });
     }
 
@@ -388,7 +375,7 @@ impl App {
                 pending.package_index = index;
             }
         }
-        self.refresh_dialog();
+        self.dispatch(AppEvent::DialogChanged);
     }
 
     pub(super) fn set_dialog_flag(&self, index: i32, checked: bool, addon: bool) {
@@ -404,7 +391,7 @@ impl App {
                 }
             }
         }
-        self.refresh_dialog();
+        self.dispatch(AppEvent::DialogChanged);
     }
 
     pub(super) fn set_dependency_enabled(&self, index: i32, checked: bool) {
@@ -415,7 +402,7 @@ impl App {
                 }
             }
         }
-        self.refresh_dialog();
+        self.dispatch(AppEvent::DialogChanged);
     }
 
     pub(super) fn set_dependency_version(&self, index: i32, label: &str) {
@@ -426,7 +413,7 @@ impl App {
                 }
             }
         }
-        self.refresh_dialog();
+        self.dispatch(AppEvent::DialogChanged);
     }
 
     pub(super) fn set_dependency_extension(&self, dependency: i32, extension: i32, checked: bool) {
@@ -442,7 +429,7 @@ impl App {
                 }
             }
         }
-        self.refresh_dialog();
+        self.dispatch(AppEvent::DialogChanged);
     }
 
     pub(super) fn select_dialog_editor(&self, label: &str) {
@@ -463,7 +450,7 @@ impl App {
                 }
             }
         }
-        self.refresh_dialog();
+        self.dispatch(AppEvent::DialogChanged);
     }
 
     pub(super) fn set_dialog_editor_extension(&self, index: i32, checked: bool) {
@@ -477,7 +464,7 @@ impl App {
                 }
             }
         }
-        self.refresh_dialog();
+        self.dispatch(AppEvent::DialogChanged);
     }
 }
 

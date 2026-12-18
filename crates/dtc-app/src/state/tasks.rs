@@ -37,9 +37,7 @@ impl App {
                 }
             }
             RetryAction::Flow(flow_id) => {
-                if let Ok(mut inner) = self.inner.lock() {
-                    inner.selected_flow = Some(flow_id);
-                }
+                self.dispatch(AppEvent::SelectFlow(flow_id));
                 self.run_selected_flow();
             }
             RetryAction::Uninstall {

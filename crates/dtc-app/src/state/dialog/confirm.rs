@@ -34,7 +34,7 @@ impl App {
                     }
                 }
             }
-            self.refresh_dialog();
+            self.dispatch(AppEvent::DialogChanged);
             return;
         }
 
@@ -238,18 +238,10 @@ impl App {
             (steps, save_scope, save_sources)
         };
 
-        ui.set_dialog_visible(false);
-        if let Ok(mut inner) = self.inner.lock() {
-            if let Some(scope) = save_scope {
-                inner.settings.default_scope = scope;
-            }
-            if let Some(value) = save_sources {
-                inner.settings.configure_mirror_env = value;
-            }
-            let _ = inner.settings.save(&DataPaths::settings_file());
-            inner.pending = None;
-        }
-        refresh_settings(&ui, &self.inner);
+        self.dispatch(AppEvent::DialogInstallConfirmed {
+            scope: save_scope,
+            configure_sources: save_sources,
+        });
 
         self.spawn_install_steps(steps);
     }
@@ -321,60 +313,30 @@ impl App {
                         let installed =
                             InstallService::install(&downloads, request, &context).await?;
 
-                        if let Ok(mut inner) = inner.lock() {
-                            inner
-                                .settings
-                                .record_install(&task_tool.id, scope, Some(&installed));
-                            let _ = inner.settings.save(&DataPaths::settings_file());
-                        }
-
                         let latest = inner
                             .lock()
                             .map(|guard| guard.latest_versions.clone())
                             .unwrap_or_default();
                         let info = ToolDetector::detect_with_latest(&task_tool, &latest).await;
-                        if let Ok(mut inner) = inner.lock() {
-                            match inner
-                                .infos
-                                .iter_mut()
-                                .find(|item| item.tool.id == task_tool.id)
-                            {
-                                Some(item) => *item = info,
-                                None => inner.infos.push(info),
-                            }
-                        }
+                        client_app.emit(AppEvent::ToolInstalled {
+                            tool_id: task_tool.id.clone(),
+                            scope,
+                            version: installed,
+                            info,
+                        });
                         Ok(())
                     })
                     .await;
 
                 // 每步结束即刷新，依赖安装结果先于主工具显示。
-                let inner = app.inner.clone();
-                let ui = app.ui.clone();
-                let _ = slint::invoke_from_event_loop(move || {
-                    if let Some(ui) = ui.upgrade() {
-                        refresh_rows(&ui, &inner);
-                        refresh_tasks(&ui, &inner);
-                        refresh_settings(&ui, &inner);
-                    }
-                });
+                app.emit(AppEvent::InstallStepFinished);
             }
 
             if auto_clear {
                 let _ = DataPaths::clear_downloads_cache();
             }
-            if let Ok(mut inner) = app.inner.lock() {
-                inner.cache_size = DataPaths::downloads_cache_size();
-            }
-
-            let inner = app.inner.clone();
-            let ui = app.ui.clone();
-            let _ = slint::invoke_from_event_loop(move || {
-                if let Some(ui) = ui.upgrade() {
-                    refresh_rows(&ui, &inner);
-                    refresh_tasks(&ui, &inner);
-                    refresh_settings(&ui, &inner);
-                }
-            });
+            let cache_size = DataPaths::downloads_cache_size();
+            app.emit(AppEvent::InstallBatchFinished { cache_size });
             app.refresh_latest_versions();
         });
     }
