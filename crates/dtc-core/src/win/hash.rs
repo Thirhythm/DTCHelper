@@ -118,3 +118,67 @@ pub fn find_sha256(text: &str, file_name: &str) -> Option<String> {
 
     single
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    const HASH_A: &str = "4d3d2f2e5f6a7b8c9d0e1f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e";
+    const HASH_B: &str = "9a8b7c6d5e4f3a2b1c0d9e8f7a6b5c4d3e2f1a0b9c8d7e6f5a4b3c2d1e0f9a8b";
+    const HASH_C: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+    const HASH_D: &str = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+
+    fn checksum_fixture() -> String {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("hash")
+            .join("SHASUMS256.txt");
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("读取 fixture {} 失败：{error}", path.display()))
+    }
+
+    #[test]
+    fn recognizes_sha256_format() {
+        assert!(is_sha256(HASH_A));
+        assert!(is_sha256(&HASH_A.to_uppercase()));
+        assert!(!is_sha256("abc"));
+        assert!(!is_sha256(&format!("{HASH_A}0")));
+        assert!(!is_sha256(&HASH_A.replace("4d", "zz")));
+    }
+
+    #[test]
+    fn finds_hashes_in_gnu_and_bsd_checksum_fixtures() {
+        let text = checksum_fixture();
+        assert_eq!(
+            find_sha256(&text, "node-v22.14.0-win-x64.zip").as_deref(),
+            Some(HASH_A)
+        );
+        // GNU 校验文件里的 `*文件名` 写法。
+        assert_eq!(
+            find_sha256(&text, "node-v22.14.0-win-x64.7z").as_deref(),
+            Some(HASH_B)
+        );
+        // BSD 校验文件：`SHA256 (文件名) = 哈希`。
+        assert_eq!(
+            find_sha256(&text, "node-v20.19.0-x64.msi").as_deref(),
+            Some(HASH_D)
+        );
+        // 传入完整路径时按文件名部分匹配。
+        assert_eq!(
+            find_sha256(&text, "C:\\Downloads\\node-v20.19.0-win-x64.zip").as_deref(),
+            Some(HASH_C)
+        );
+        assert_eq!(find_sha256(&text, "missing.zip"), None);
+    }
+
+    #[test]
+    fn tolerates_comments_crlf_and_bare_hash_files() {
+        let text = format!("# 注释行\r\n\r\n{}\r\n", HASH_A.to_uppercase());
+        assert_eq!(find_sha256(&text, "anything.zip").as_deref(), Some(HASH_A));
+        assert_eq!(find_sha256(&text, "").as_deref(), Some(HASH_A));
+        assert_eq!(find_sha256("not a hash file\n", "anything.zip"), None);
+        assert_eq!(find_sha256("", "anything.zip"), None);
+    }
+}

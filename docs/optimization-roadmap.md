@@ -33,8 +33,8 @@
 1. **拆分巨型文件**：已拆分。`crates/dtc-app/src/state.rs` 从约 95 KB 降到约 22 KB，仅保留类型、启动、回调绑定与公共骨架；其余逻辑拆入 `state/dialog/`（安装对话框，按入口交互、表单刷新、版本加载、确认编排拆分）、`state/view.rs`（列表/设置模型）、`state/tasks.rs`（任务与重试）、`state/flows.rs`、`state/uninstall.rs`、`state/icons.rs`。Slint 侧 `app.slint` 从约 2100 行降到约 690 行，抽出了 `components/` 下的 `models`、`icons`、`widgets`、`tool_list`、`settings_page`、`install_dialog`、`task_center`、`confirm_dialog`。`dialog` 已按同类逻辑再拆一层，后续可继续收敛 `Inner + Mutex` 数据流。
 2. **数据流改造**：当前是 `Inner + Mutex + 多个 refresh_*` 手工同步；可引入 `AppEvent` 枚举 + 单向数据流，把“业务结果 → UI 状态”的刷新收敛到一处。
 3. **CI 与质量门禁**：已新增 `rustfmt.toml` 与 `.github/workflows/ci.yml`（Windows runner，`fmt --check` → `clippy -D warnings` → `test`），并修复了全仓库 clippy 告警、统一了格式。后续可再加 `cargo-deny` / `cargo-audit`，并让 `export.ps1` 在 tag 触发时自动产出 Release。
-4. **测试韧性**：`toolchain_assets.rs` 硬编码内置工具数量（56），新增工具必须改测试；可改为遍历目录断言。版本解析建议使用录制的 HTML/JSON fixture 做离线快照测试。
-5. **配置解析覆盖**：`sha256` / `checksums` 已支持，建议补充校验文件解析、缺字段报错的专项测试。
+4. **测试韧性**：已实现。`toolchain_assets.rs` 不再硬编码内置工具数量，改为统计 `assets/toolchains` 目录中的 YAML 文件并校验来源路径存在；`flow_layer.rs` 不再硬编码内置流程数量；新增 `crates/dtc-core/tests/fixtures/` 录制的 HTML/JSON/TOML 离线快照测试，覆盖 JSON、目录列表（含探测）、textRegex、GitHub Release、JSON Index 两级索引，以及缺失录制时回退 `version.fallback`。
+5. **配置解析覆盖**：已实现。补充校验文件解析测试（GNU 两空格 / `*` 前缀、BSD、单哈希、注释与 CRLF、完整路径匹配）与 `artifacts.*.sha256` / `checksums` 字段解析及缺字段报错专项测试。
 
 ## 四、产品扩展
 
@@ -165,3 +165,18 @@
 - **预取**：`crates/dtc-app/src/state/versions.rs` 新增 `prefetch_version_lists`，进入安装页（侧边栏新增 `install-page-opened` 回调，首页「去安装」沿用 `open-install-page`）后为带版本列表且支持版本选择的工具按默认镜像分批（每批 4 个）预取，已有新鲜缓存或预取进行中时跳过。
 - **共享下载客户端**：`App` 持有惰性初始化的 `Arc<DownloadClient>`，版本列表加载、自定义镜像探测、最新版本刷新、图标下载、流程与安装任务统一复用，不再每次新建连接池。
 - **测试**：新增版本列表缓存 TTL 过期与磁盘持久化、损坏文件容错与按镜像隔离、缓存复用与强制刷新覆盖共 3 项测试；`cargo fmt --check`、`clippy -D warnings` 与全部测试通过。
+
+## 十七、测试韧性增强（2026-12-18）
+
+- **去掉数量硬编码**：`crates/dtc-core/tests/toolchain_assets.rs` 改为遍历 `assets/toolchains` 统计 `.yaml` / `.yml` 文件数并与注册表加载数量比对，同时校验每个工具的来源文件存在；`crates/dtc-core/tests/flow_layer.rs` 不再断言内置流程固定为 3 个，改为非空、包含预期示例并以下拉方式校验自定义流程数量。
+- **离线版本解析快照**：`VersionResolver` 新增测试专用的 fixture 传输层（按完整 URL 命中录制文本，未命中视为请求失败），测试不发起任何网络请求；新增 `crates/dtc-core/tests/fixtures/versions/` 录制样本，覆盖：
+  - Node.js `index.json`（LTS 过滤、stripPrefix、版本列表排序）与缺失录制回退 `version.fallback`；
+  - Python 目录 HTML 列表与 `HEAD` 探测回退到存在安装包的版本；
+  - Go JSON 稳定版本筛选；
+  - Rust `channel-rust-stable.toml` textRegex 与 GitHub Releases 过滤（草稿/预发布/非语义化标签）；
+  - Dev-C++ GitHub Release `latest` API 与 `downloadUrl` 模板渲染；
+  - .NET JSON Index 两级索引（`releases-index` → `releases.json`）并跳过 EOL 渠道。
+- **配置解析与校验覆盖**：
+  - `win/hash.rs` 新增 `is_sha256` 与校验文件解析测试，使用 `tests/fixtures/hash/SHASUMS256.txt` 录制样本验证 GNU 两空格、`*` 前缀、BSD 格式、完整路径匹配与缺失文件，并覆盖注释、CRLF、纯哈希文件与非法输入；
+  - `toolchain_assets.rs` 新增 `artifacts.user.sha256` / `checksums.url` / `checksums.file` 解析测试，以及 `checksums` 缺少 `url`、安装包缺少 `fileName`/`url` 的中文报错断言。
+- **校验**：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace --tests` 全部通过。

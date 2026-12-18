@@ -28,7 +28,7 @@ fn temp_dir(name: &str) -> PathBuf {
 #[test]
 fn builtin_flows_are_valid() {
     let flows = flow::builtin_flows();
-    assert_eq!(flows.len(), 3);
+    assert!(!flows.is_empty(), "应至少包含一个内置流程");
     let names: Vec<&str> = flows.iter().map(|flow| flow.name.as_str()).collect();
     assert!(names.contains(&"npm 镜像配置（示例）"));
     assert!(names.contains(&"VS Code 中文语言包（示例）"));
@@ -171,7 +171,11 @@ fn loads_imports_and_rejects_flows() {
     fs::write(directory.join("local.yaml"), valid).unwrap();
 
     let flows = flow::load_flows(&directory);
-    assert_eq!(flows.len(), 4, "内置 3 个 + 自定义 1 个");
+    assert_eq!(
+        flows.len(),
+        flow::builtin_flows().len() + 1,
+        "内置流程应全部加载，并额外包含 1 个自定义流程"
+    );
     let local = flows
         .iter()
         .find(|flow| !flow.builtin)

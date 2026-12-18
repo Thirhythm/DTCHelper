@@ -1,0 +1,27 @@
+[
+  {
+    "tag_name": "Dev-Cpp_6.4",
+    "draft": false,
+    "prerelease": true,
+    "assets": [
+      {"name": "Embarcadero_Dev-Cpp_6.4_TDM-GCC_9.2_Setup.exe", "size": 50000000}
+    ]
+  },
+  {
+    "tag_name": "Dev-Cpp_6.3",
+    "draft": false,
+    "prerelease": false,
+    "assets": [
+      {"name": "Source code (zip)", "size": 1024},
+      {"name": "Embarcadero_Dev-Cpp_6.3_TDM-GCC_9.2_Setup.exe", "size": 49807360}
+    ]
+  },
+  {
+    "tag_name": "Dev-Cpp_6.2",
+    "draft": false,
+    "prerelease": false,
+    "assets": [
+      {"name": "Embarcadero_Dev-Cpp_6.2_TDM-GCC_9.2_Setup.exe", "size": 49152000}
+    ]
+  }
+]

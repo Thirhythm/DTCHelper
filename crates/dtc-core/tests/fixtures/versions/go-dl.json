@@ -1,0 +1,6 @@
+[
+  {"version":"go1.26.1","stable":true,"files":[{"filename":"go1.26.1.windows-amd64.zip","os":"windows","arch":"amd64","version":"go1.26.1","sha256":"7f2a0e2c2b8b7d5b8f2b2b8a9d5e6c2f41f1a2b3c4d5e6f708192a3b4c5d6e7f","size":68157440,"kind":"archive"}]},
+  {"version":"go1.26.0","stable":true,"files":[{"filename":"go1.26.0.windows-amd64.zip","os":"windows","arch":"amd64","version":"go1.26.0","sha256":"0a1b2c3d4e5f60718293a4b5c6d7e8f90a1b2c3d4e5f60718293a4b5c6d7e8f9","size":68100000,"kind":"archive"}]},
+  {"version":"go1.27.0-rc1","stable":false,"files":[{"filename":"go1.27.0-rc1.windows-amd64.zip","os":"windows","arch":"amd64","version":"go1.27.0-rc1","sha256":"ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff","size":69000000,"kind":"archive"}]},
+  {"version":"go1.25.9","stable":true,"files":[{"filename":"go1.25.9.windows-amd64.zip","os":"windows","arch":"amd64","version":"go1.25.9","sha256":"11223344556677889900aabbccddeeff00112233445566778899aabbccddeeff","size":67500000,"kind":"archive"}]}
+]

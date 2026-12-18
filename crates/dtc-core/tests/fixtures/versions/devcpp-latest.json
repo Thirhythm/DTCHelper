@@ -1,0 +1,10 @@
+{
+  "tag_name": "Dev-Cpp_6.3",
+  "name": "Embarcadero Dev-Cpp 6.3",
+  "draft": false,
+  "prerelease": false,
+  "assets": [
+    {"name": "Embarcadero_Dev-Cpp_6.3_TDM-GCC_9.2_Setup.exe", "size": 49807360},
+    {"name": "Source code (zip)", "size": 1024}
+  ]
+}

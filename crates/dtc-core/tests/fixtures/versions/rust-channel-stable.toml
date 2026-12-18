@@ -1,0 +1,9 @@
+manifest-version = "2"
+date = "2025-04-03"
+
+[pkg.rust]
+version = "1.87.0 (a280d6dc7 2025-04-03)"
+git_commit_hash = "a280d6dc7a1b2c3d4e5f60718293a4b5c6d7e8f9"
+
+[pkg.rust.target.x86_64-pc-windows-msvc]
+available = true

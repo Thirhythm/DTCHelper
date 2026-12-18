@@ -108,10 +108,11 @@ CI（`.github/workflows/ci.yml`）在 Windows runner 上对 push 到 `main` 与�
 
 测试文件：
 
-- `crates/dtc-core/tests/toolchain_assets.rs`：56 个内置 YAML 的解析、排序与兼容写法。
+- `crates/dtc-core/tests/toolchain_assets.rs`：内置 YAML 的解析、排序、兼容写法与校验配置解析（按目录文件数校验数量，不硬编码工具数）。
 - `crates/dtc-core/tests/tool_matrix.rs`：依赖引用、编辑器联动与扩展筛选。
 - `crates/dtc-core/tests/flow_layer.rs`：流程解析、校验与执行，扩展 `locale` 写入。
 - `crates/dtc-core/tests/system_layer.rs`：路径规范化、压缩包处理、目录联接、软件源环境变量。
+- `crates/dtc-core/tests/fixtures/`：版本解析与校验文件的离线录制样本，供单元测试做快照断言。
 
 ## 数据目录
 

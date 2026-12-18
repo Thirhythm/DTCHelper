@@ -1,7 +1,8 @@
 //! 工具链 YAML 解析的行为契约，与 Flutter 版 `tool_config_parser` 对齐。
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 
 use dtc_core::models::InstallScope;
 use dtc_core::registry::{ToolRegistry, parse};
@@ -12,6 +13,18 @@ fn assets_dir() -> PathBuf {
         .join("..")
         .join("assets")
         .join("toolchains")
+}
+
+fn yaml_file_count(directory: &Path) -> usize {
+    fs::read_dir(directory)
+        .expect("读取工具链配置目录失败")
+        .flatten()
+        .filter(|entry| entry.path().is_file())
+        .filter(|entry| {
+            let name = entry.file_name().to_string_lossy().to_lowercase();
+            name.ends_with(".yaml") || name.ends_with(".yml")
+        })
+        .count()
 }
 
 /// 一份可解析的最小配置，`extra` 用于追加被测字段。
@@ -52,11 +65,26 @@ fn builtin_toolchains_parse_and_sort() {
         .map(|item| item.to_string())
         .collect();
     assert!(issues.is_empty(), "存在解析问题：{issues:#?}");
-    assert_eq!(registry.tools().len(), 56, "内置工具链数量应为 56");
+    let expected_count = yaml_file_count(&assets_dir());
+    assert!(expected_count > 0, "内置工具链配置目录为空");
+    assert_eq!(
+        registry.tools().len(),
+        expected_count,
+        "加载的工具数量应与目录中的 YAML 文件数量一致"
+    );
 
     let mut ids = HashSet::new();
     for tool in registry.tools() {
         assert!(ids.insert(tool.id.clone()), "重复的 id：{}", tool.id);
+        let source = tool
+            .source_path
+            .as_deref()
+            .unwrap_or_else(|| panic!("{} 缺少来源路径", tool.id));
+        assert!(
+            Path::new(source).is_file(),
+            "{} 的来源文件不存在：{source}",
+            tool.id
+        );
         assert!(!tool.mirrors.is_empty(), "{} 未配置 mirrors", tool.id);
         assert!(
             !tool.version.sources.is_empty(),
@@ -213,6 +241,60 @@ fn reports_addon_missing_fields() {
             .iter()
             .any(|error| error == "addons.templates 缺少 url、target"),
         "实际：{errors:#?}"
+    );
+}
+
+#[test]
+fn parses_artifact_sha256_and_checksums() {
+    let tool = parse_extra(
+        "artifacts:\n\
+         \x20 user:\n\
+         \x20   fileName: 'demo-{{version}}.zip'\n\
+         \x20   url: '{{mirror}}/demo-{{version}}.zip'\n\
+         \x20   sha256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\n\
+         \x20   checksums:\n\
+         \x20     url: '{{mirror}}/SHA256SUMS'\n\
+         \x20     file: 'demo-{{version}}.zip'\n",
+    );
+
+    let artifact = tool
+        .artifact_for(InstallScope::User)
+        .expect("应解析出用户级安装包配置");
+    assert_eq!(
+        artifact.sha256.as_deref(),
+        Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    );
+    let checksums = artifact.checksums.as_ref().expect("应解析出校验文件配置");
+    assert_eq!(checksums.url, "{{mirror}}/SHA256SUMS");
+    assert_eq!(checksums.file.as_deref(), Some("demo-{{version}}.zip"));
+}
+
+#[test]
+fn reports_invalid_artifacts_checksums() {
+    let missing_url = parse_errors(&minimal(
+        "artifacts:\n\
+         \x20 user:\n\
+         \x20   fileName: demo.zip\n\
+         \x20   checksums:\n\
+         \x20     file: demo.zip\n",
+    ));
+    assert!(
+        missing_url
+            .iter()
+            .any(|error| error == "artifacts.user.checksums 缺少 url"),
+        "实际：{missing_url:#?}"
+    );
+
+    let missing_target = parse_errors(&minimal(
+        "artifacts:\n\
+         \x20 user:\n\
+         \x20   sha256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\n",
+    ));
+    assert!(
+        missing_target
+            .iter()
+            .any(|error| error == "artifacts.user 至少需要 fileName 或 url"),
+        "实际：{missing_target:#?}"
     );
 }
 

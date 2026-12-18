@@ -85,11 +85,29 @@ pub struct VersionEntry {
 
 pub struct VersionResolver<'a> {
     downloads: &'a DownloadClient,
+    /// 离线测试用：按完整 URL 提供录制的响应文本，未命中视为请求失败。
+    #[cfg(test)]
+    fixtures: Option<&'a std::collections::HashMap<String, String>>,
 }
 
 impl<'a> VersionResolver<'a> {
     pub fn new(downloads: &'a DownloadClient) -> Self {
-        Self { downloads }
+        Self {
+            downloads,
+            #[cfg(test)]
+            fixtures: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_fixtures(
+        downloads: &'a DownloadClient,
+        fixtures: &'a std::collections::HashMap<String, String>,
+    ) -> Self {
+        Self {
+            downloads,
+            fixtures: Some(fixtures),
+        }
     }
 
     /// 获取可安装的版本列表（从新到旧）。
@@ -245,10 +263,25 @@ impl<'a> VersionResolver<'a> {
     }
 
     async fn fetch(&self, url: &str) -> Result<String, String> {
+        #[cfg(test)]
+        if let Some(fixtures) = self.fixtures {
+            return fixtures
+                .get(url)
+                .cloned()
+                .ok_or_else(|| format!("未录制的地址：{url}"));
+        }
         self.downloads
             .get_string(url, FETCH_TIMEOUT)
             .await
             .map_err(|error| error.to_string())
+    }
+
+    async fn exists(&self, url: &str) -> bool {
+        #[cfg(test)]
+        if let Some(fixtures) = self.fixtures {
+            return fixtures.contains_key(url);
+        }
+        self.downloads.exists(url, Duration::from_secs(20)).await
     }
 
     async fn resolve_json(
@@ -352,11 +385,7 @@ impl<'a> VersionResolver<'a> {
                         variables,
                         &[("version".to_string(), version.clone())],
                     )?;
-                    if self
-                        .downloads
-                        .exists(&probe_url, Duration::from_secs(20))
-                        .await
-                    {
+                    if self.exists(&probe_url).await {
                         return Ok(Some(ResolvedVersion {
                             version: version.clone(),
                             from_fallback: false,
@@ -1206,7 +1235,34 @@ fn href_candidates(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+    use std::path::PathBuf;
+
     use super::*;
+    use crate::registry::ToolRegistry;
+
+    fn fixture(name: &str) -> String {
+        let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("tests")
+            .join("fixtures")
+            .join("versions")
+            .join(name);
+        std::fs::read_to_string(&path)
+            .unwrap_or_else(|error| panic!("读取 fixture {} 失败：{error}", path.display()))
+    }
+
+    fn registry() -> ToolRegistry {
+        let assets = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("..")
+            .join("assets")
+            .join("toolchains");
+        ToolRegistry::load(&assets, None)
+    }
+
+    fn versions(entries: &[VersionEntry]) -> Vec<&str> {
+        entries.iter().map(|entry| entry.version.as_str()).collect()
+    }
 
     #[test]
     fn compares_versions_with_build_segment() {
@@ -1221,17 +1277,219 @@ mod tests {
 
     #[test]
     fn renders_mirror_template_for_probe() {
-        let assets = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("assets")
-            .join("toolchains");
-        let registry = crate::registry::ToolRegistry::load(&assets, None);
+        let registry = registry();
         let node = registry.by_id("node").expect("应存在 node 配置");
         assert_eq!(
             mirror_probe_url(node, "https://mirror.example.com/node/").as_deref(),
             Some("https://mirror.example.com/node/index.json")
         );
         assert!(mirror_probe_url(node, "   ").is_none());
+    }
+
+    #[tokio::test]
+    async fn node_json_fixture_matches_snapshot() {
+        let registry = registry();
+        let node = registry.by_id("node").expect("应存在 node 配置");
+        let mut fixtures = HashMap::new();
+        fixtures.insert(
+            "https://mirror.test/node/index.json".to_string(),
+            fixture("node-index.json"),
+        );
+        let downloads = DownloadClient::new().expect("初始化下载客户端失败");
+        let resolver = VersionResolver::with_fixtures(&downloads, &fixtures);
+
+        let resolved = resolver
+            .resolve(node, "npmmirror", "https://mirror.test/node")
+            .await
+            .expect("解析最新版本失败");
+        assert_eq!(resolved.version, "22.14.0");
+        assert!(!resolved.from_fallback);
+        assert_eq!(resolved.download_url, None);
+
+        let entries = resolver
+            .list_versions(node, "npmmirror", "https://mirror.test/node")
+            .await;
+        assert_eq!(
+            versions(&entries),
+            vec!["23.11.0", "22.14.0", "20.19.0", "18.20.8"]
+        );
+        assert!(entries.iter().all(|entry| entry.download_url.is_none()));
+    }
+
+    #[tokio::test]
+    async fn node_missing_fixture_falls_back_to_configured_version() {
+        let registry = registry();
+        let node = registry.by_id("node").expect("应存在 node 配置");
+        let fixtures = HashMap::new();
+        let downloads = DownloadClient::new().expect("初始化下载客户端失败");
+        let resolver = VersionResolver::with_fixtures(&downloads, &fixtures);
+
+        let resolved = resolver
+            .resolve(node, "npmmirror", "https://mirror.test/node")
+            .await
+            .expect("全部来源失败时应回退到 version.fallback");
+        assert!(resolved.from_fallback);
+        assert_eq!(
+            Some(resolved.version.as_str()),
+            node.version.fallback.as_deref()
+        );
+    }
+
+    #[tokio::test]
+    async fn python_listing_fixture_matches_snapshot() {
+        let registry = registry();
+        let python = registry.by_id("python").expect("应存在 python 配置");
+        let mut fixtures = HashMap::new();
+        fixtures.insert(
+            "https://mirror.test/python/".to_string(),
+            fixture("python-ftp.html"),
+        );
+        // 新版本目录存在，但安装包只探测到 3.13.4。
+        fixtures.insert(
+            "https://mirror.test/python/3.13.4/python-3.13.4-amd64.exe".to_string(),
+            String::new(),
+        );
+        let downloads = DownloadClient::new().expect("初始化下载客户端失败");
+        let resolver = VersionResolver::with_fixtures(&downloads, &fixtures);
+
+        let resolved = resolver
+            .resolve(python, "npmmirror", "https://mirror.test/python")
+            .await
+            .expect("解析最新版本失败");
+        assert_eq!(resolved.version, "3.13.4");
+        assert!(!resolved.from_fallback);
+
+        let entries = resolver
+            .list_versions(python, "npmmirror", "https://mirror.test/python")
+            .await;
+        assert_eq!(versions(&entries), vec!["3.13.5", "3.13.4", "3.12.10"]);
+    }
+
+    #[tokio::test]
+    async fn go_json_fixture_matches_snapshot() {
+        let registry = registry();
+        let go = registry.by_id("go").expect("应存在 go 配置");
+        let body = fixture("go-dl.json");
+        let mut fixtures = HashMap::new();
+        fixtures.insert(
+            "https://golang.google.cn/dl/?mode=json&include=all".to_string(),
+            body.clone(),
+        );
+        fixtures.insert("https://golang.google.cn/dl/?mode=json".to_string(), body);
+        let downloads = DownloadClient::new().expect("初始化下载客户端失败");
+        let resolver = VersionResolver::with_fixtures(&downloads, &fixtures);
+
+        let resolved = resolver
+            .resolve(go, "aliyun", "https://mirror.test/go")
+            .await
+            .expect("解析最新版本失败");
+        assert_eq!(resolved.version, "1.26.1");
+        assert!(!resolved.from_fallback);
+
+        let entries = resolver
+            .list_versions(go, "aliyun", "https://mirror.test/go")
+            .await;
+        assert_eq!(versions(&entries), vec!["1.26.1", "1.26.0", "1.25.9"]);
+    }
+
+    #[tokio::test]
+    async fn rust_text_and_release_fixtures_match_snapshot() {
+        let registry = registry();
+        let rust = registry.by_id("rust").expect("应存在 rust 配置");
+        let mut fixtures = HashMap::new();
+        fixtures.insert(
+            "https://mirror.test/rust/dist/channel-rust-stable.toml".to_string(),
+            fixture("rust-channel-stable.toml"),
+        );
+        fixtures.insert(
+            "https://api.github.com/repos/rust-lang/rust/releases?per_page=100".to_string(),
+            fixture("rust-releases.json"),
+        );
+        let downloads = DownloadClient::new().expect("初始化下载客户端失败");
+        let resolver = VersionResolver::with_fixtures(&downloads, &fixtures);
+
+        let resolved = resolver
+            .resolve(rust, "rsproxy", "https://mirror.test/rust")
+            .await
+            .expect("解析最新版本失败");
+        assert_eq!(resolved.version, "1.87.0");
+        assert!(!resolved.from_fallback);
+        assert_eq!(resolved.download_url, None);
+
+        let entries = resolver
+            .list_versions(rust, "rsproxy", "https://mirror.test/rust")
+            .await;
+        assert_eq!(versions(&entries), vec!["1.86.0", "1.85.1", "1.84.0"]);
+    }
+
+    #[tokio::test]
+    async fn github_release_fixtures_match_snapshot() {
+        let registry = registry();
+        let dev_cpp = registry.by_id("dev-cpp").expect("应存在 dev-cpp 配置");
+        let mut fixtures = HashMap::new();
+        fixtures.insert(
+            "https://api.github.com/repos/Embarcadero/Dev-Cpp/releases/latest".to_string(),
+            fixture("devcpp-latest.json"),
+        );
+        fixtures.insert(
+            "https://api.github.com/repos/Embarcadero/Dev-Cpp/releases?per_page=100".to_string(),
+            fixture("devcpp-releases.json"),
+        );
+        let downloads = DownloadClient::new().expect("初始化下载客户端失败");
+        let resolver = VersionResolver::with_fixtures(&downloads, &fixtures);
+
+        let resolved = resolver
+            .resolve(dev_cpp, "ghproxy", "https://mirror.test")
+            .await
+            .expect("解析最新版本失败");
+        assert_eq!(resolved.version, "6.3");
+        assert!(!resolved.from_fallback);
+        assert_eq!(
+            resolved.download_url.as_deref(),
+            Some(
+                "https://mirror.test/Embarcadero/Dev-Cpp/releases/download/Dev-Cpp_6.3/Embarcadero_Dev-Cpp_6.3_TDM-GCC_9.2_Setup.exe"
+            )
+        );
+
+        let entries = resolver
+            .list_versions(dev_cpp, "ghproxy", "https://mirror.test")
+            .await;
+        assert_eq!(versions(&entries), vec!["6.3", "6.2"]);
+        assert!(entries.iter().all(|entry| entry.download_url.is_some()));
+    }
+
+    #[tokio::test]
+    async fn dotnet_json_index_fixture_matches_snapshot() {
+        let registry = registry();
+        let dotnet = registry.by_id("dotnet").expect("应存在 dotnet 配置");
+        let base = "https://dotnetcli.blob.core.windows.net/dotnet/release-metadata";
+        let mut fixtures = HashMap::new();
+        fixtures.insert(
+            format!("{base}/releases-index.json"),
+            fixture("dotnet-releases-index.json"),
+        );
+        for channel in ["10.0", "9.0", "8.0"] {
+            fixtures.insert(
+                format!("{base}/{channel}/releases.json"),
+                fixture(&format!("dotnet-releases-{channel}.json")),
+            );
+        }
+        let downloads = DownloadClient::new().expect("初始化下载客户端失败");
+        let resolver = VersionResolver::with_fixtures(&downloads, &fixtures);
+
+        let resolved = resolver
+            .resolve(dotnet, "official", "https://mirror.test/dotnet")
+            .await
+            .expect("解析最新版本失败");
+        assert_eq!(resolved.version, "10.0.101");
+        assert!(!resolved.from_fallback);
+
+        let entries = resolver
+            .list_versions(dotnet, "official", "https://mirror.test/dotnet")
+            .await;
+        assert_eq!(
+            versions(&entries),
+            vec!["10.0.101", "10.0.100", "9.0.300", "8.0.410"]
+        );
     }
 }

@@ -1,0 +1,8 @@
+[
+  {"tag_name":"1.88.0","prerelease":false,"draft":true,"assets":[]},
+  {"tag_name":"1.87.0-beta.1","prerelease":true,"draft":false,"assets":[]},
+  {"tag_name":"1.87.0-nightly","prerelease":false,"draft":false,"assets":[]},
+  {"tag_name":"1.86.0","prerelease":false,"draft":false,"assets":[]},
+  {"tag_name":"1.85.1","prerelease":false,"draft":false,"assets":[]},
+  {"tag_name":"1.84.0","prerelease":false,"draft":false,"assets":[]}
+]

@@ -1,0 +1,40 @@
+{
+  "releases-index": [
+    {
+      "channel-version": "10.0",
+      "latest-release": "10.0.1",
+      "latest-release-date": "2025-04-08",
+      "latest-sdk": "10.0.101",
+      "release-type": "lts",
+      "support-phase": "active",
+      "releases.json": "https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/10.0/releases.json"
+    },
+    {
+      "channel-version": "9.0",
+      "latest-release": "9.0.3",
+      "latest-release-date": "2025-04-08",
+      "latest-sdk": "9.0.300",
+      "release-type": "sts",
+      "support-phase": "active",
+      "releases.json": "https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/9.0/releases.json"
+    },
+    {
+      "channel-version": "8.0",
+      "latest-release": "8.0.15",
+      "latest-release-date": "2025-04-08",
+      "latest-sdk": "8.0.410",
+      "release-type": "lts",
+      "support-phase": "active",
+      "releases.json": "https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/8.0/releases.json"
+    },
+    {
+      "channel-version": "6.0",
+      "latest-release": "6.0.36",
+      "latest-release-date": "2024-11-12",
+      "latest-sdk": "6.0.428",
+      "release-type": "lts",
+      "support-phase": "eol",
+      "releases.json": "https://dotnetcli.blob.core.windows.net/dotnet/release-metadata/6.0/releases.json"
+    }
+  ]
+}
