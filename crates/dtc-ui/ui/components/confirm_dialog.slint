@@ -1,12 +1,14 @@
-﻿//! 卸载 / 删除流程的二次确认对话框。
+﻿//! 卸载 / 删除流程 / 流程预览的二次确认对话框。
 
-import { Button } from "std-widgets.slint";
+import { Button, ScrollView } from "std-widgets.slint";
 import { Theme } from "../theme.slint";
 import { PrimaryButton } from "widgets.slint";
 
 export component ConfirmDialog inherits Rectangle {
     in property <string> confirm-title;
     in property <string> confirm-text;
+    // 确认按钮文案：卸载、删除、导入、运行等
+    in property <string> confirm-accept-text: "确定";
 
     callback accept();
     callback cancel();
@@ -18,8 +20,8 @@ export component ConfirmDialog inherits Rectangle {
             HorizontalLayout {
                 alignment: center;
                 Rectangle {
-                    width: 420px;
-                    height: 200px;
+                    width: 540px;
+                    height: 420px;
                     background: Theme.surface-color;
                     border-width: 1px;
                     border-color: Theme.border-color;
@@ -34,16 +36,23 @@ export component ConfirmDialog inherits Rectangle {
                             color: Theme.text-color;
                             font-size: 16px;
                             font-weight: 600;
-                        }
-                        Text {
-                            text: root.confirm-text;
-                            color: Theme.muted-color;
-                            font-size: 13px;
                             wrap: word-wrap;
+                            vertical-stretch: 0;
                         }
-                        Rectangle { }
+                        // 预览内容可能较长：允许滚动，避免溢出对话框。
+                        ScrollView {
+                            content-height: body.preferred-height;
+                            body := Text {
+                                width: parent.width;
+                                text: root.confirm-text;
+                                color: Theme.muted-color;
+                                font-size: 13px;
+                                wrap: word-wrap;
+                            }
+                        }
                         HorizontalLayout {
                             spacing: 8px;
+                            vertical-stretch: 0;
                             Rectangle { }
                             Button {
                                 text: "取消";
@@ -52,7 +61,7 @@ export component ConfirmDialog inherits Rectangle {
                                 }
                             }
                             PrimaryButton {
-                                text: "卸载";
+                                text: root.confirm-accept-text;
                                 clicked => {
                                     root.accept();
                                 }

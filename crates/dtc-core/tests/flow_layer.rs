@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use dtc_core::extensions::apply_locale;
-use dtc_core::flow::{self, FlowEngine};
+use dtc_core::flow::{self, FlowEngine, PlanStatus};
 use dtc_core::tasks::{TaskQueue, TaskStatus};
 use dtc_core::win::download::DownloadClient;
 
@@ -213,6 +213,465 @@ fn loads_imports_and_rejects_flows() {
 
     let error = flow::delete_flow(&flow::builtin_flows()[0]).expect_err("内置示例不可删除");
     assert!(error.contains("内置示例不可删除"));
+}
+
+#[test]
+fn validates_conditions_http_and_retries() {
+    let cases: Vec<(&str, &str)> = vec![
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 条件\n    type: mkdir\n    path: C:/demo\n    when: hello\n",
+            "步骤「条件」的 when 必须是键值映射",
+        ),
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 条件\n    type: mkdir\n    path: C:/demo\n    when:\n      exists: true\n",
+            "步骤「条件」的 when 需要 path 或 variable",
+        ),
+        (
+            "schema: 1\nname: 演示\nvariables:\n  mode: on\nsteps:\n  - name: 条件\n    type: mkdir\n    path: C:/demo\n    when:\n      path: C:/demo\n      variable: mode\n",
+            "步骤「条件」的 when 不能同时设置 path 与 variable",
+        ),
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 条件\n    type: mkdir\n    path: C:/demo\n    when:\n      path: C:/demo\n      exists: maybe\n",
+            "步骤「条件」的 when.exists 必须是 true 或 false",
+        ),
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 条件\n    type: mkdir\n    path: C:/demo\n    when:\n      variable: NOPE\n      equals: on\n",
+            "步骤「条件」的 when.variable 引用了未定义的变量：NOPE",
+        ),
+        (
+            "schema: 1\nname: 演示\nvariables:\n  mode: on\nsteps:\n  - name: 条件\n    type: mkdir\n    path: C:/demo\n    when:\n      variable: mode\n",
+            "步骤「条件」的 when 需要 equals 或 notEquals",
+        ),
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 条件\n    type: mkdir\n    path: C:/demo\n    when:\n      all: hello\n",
+            "步骤「条件」的 when.all 必须是数组",
+        ),
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 条件\n    type: mkdir\n    path: C:/demo\n    when:\n      all: []\n",
+            "步骤「条件」的 when.all 至少需要一个条件",
+        ),
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 条件\n    type: mkdir\n    path: C:/demo\n    when:\n      any:\n        - 直接文本\n",
+            "步骤「条件」的 when.any 的每一项必须是键值映射",
+        ),
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 条件\n    type: mkdir\n    path: C:/demo\n    when:\n      path: C:/demo\n      all:\n        - path: C:/other\n",
+            "步骤「条件」的 when 不能与 all / any 组合同时使用",
+        ),
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 条件\n    type: mkdir\n    path: C:/demo\n    when:\n      all:\n        - path: C:/a\n      any:\n        - path: C:/b\n",
+            "步骤「条件」的 when 不能同时使用 all 与 any",
+        ),
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 条件\n    type: mkdir\n    path: C:/demo\n    when:\n      all:\n        - path: C:/a\n        - variable: NOPE\n          equals: x\n",
+            "步骤「条件」的 when.variable 引用了未定义的变量：NOPE",
+        ),
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 重试\n    type: mkdir\n    path: C:/demo\n    retries: -1\n",
+            "步骤「重试」的 retries 必须是非负整数",
+        ),
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 重试\n    type: mkdir\n    path: C:/demo\n    retryDelay: 很久\n",
+            "步骤「重试」的 retryDelay 必须是数字（秒）",
+        ),
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 请求\n    type: http\n    url: ftp://example.com/api\n",
+            "步骤「请求」的 url 必须是 http/https 地址",
+        ),
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 请求\n    type: http\n    url: https://example.com/api\n    method: FETCH\n",
+            "步骤「请求」的 method 只能是",
+        ),
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 请求\n    type: http\n    url: https://example.com/api\n    headers: a\n",
+            "步骤「请求」的 headers 必须是键值映射",
+        ),
+        (
+            "schema: 1\nname: 演示\nsteps:\n  - name: 请求\n    type: http\n    url: https://example.com/api\n    expect: abc\n",
+            "步骤「请求」的 expect 必须是状态码",
+        ),
+    ];
+
+    for (content, expected) in cases {
+        let config = flow::parse(content, "case", None, false);
+        assert!(
+            config.has_errors(),
+            "应识别为校验失败：{expected}\n{content}"
+        );
+        let messages: Vec<&str> = config
+            .issues
+            .iter()
+            .map(|issue| issue.message.as_str())
+            .collect();
+        assert!(
+            messages.iter().any(|message| message.contains(expected)),
+            "缺少期望的错误文案：{expected}\n实际：{messages:?}"
+        );
+    }
+}
+
+#[test]
+fn plans_flow_with_conditions_and_elevation() {
+    let directory = temp_dir("flow-plan");
+    let base = directory.display().to_string().replace('\\', "/");
+    fs::write(directory.join("marker.txt"), "ok").unwrap();
+
+    let content = format!(
+        "schema: 1
+name: 预览流程
+variables:
+  base: \"{base}\"
+  mode: \"on\"
+steps:
+  - name: 创建目录
+    type: mkdir
+    path: ${{base}}/out
+  - name: 条件命中
+    type: mkdir
+    path: ${{base}}/hit
+    when:
+      path: ${{base}}/marker.txt
+  - name: 条件跳过
+    type: mkdir
+    path: ${{base}}/skip
+    when:
+      path: ${{base}}/missing.txt
+  - name: 变量跳过
+    type: mkdir
+    path: ${{base}}/var-skip
+    when:
+      variable: mode
+      equals: \"off\"
+  - name: 系统 PATH
+    type: path
+    action: add
+    path: ${{base}}/bin
+    scope: system
+  - name: 执行命令
+    type: run
+    command: node
+    args: [--version]
+    retries: 2
+"
+    );
+    let config = flow::parse(&content, "plan", None, false);
+    assert!(!config.has_errors(), "{:?}", config.issues);
+
+    let plan = flow::plan(&config);
+    assert_eq!(plan.steps.len(), 6);
+    assert_eq!(plan.steps[1].status, PlanStatus::Run);
+    assert_eq!(plan.steps[2].status, PlanStatus::Skip);
+    assert_eq!(plan.steps[3].status, PlanStatus::Skip);
+    assert!(plan.needs_elevation, "系统级 PATH 应标记需要提权");
+    assert!(
+        plan.commands.iter().any(|item| item == "node --version"),
+        "应列出将要执行的命令：{:?}",
+        plan.commands
+    );
+
+    let preview = plan.preview_text();
+    assert!(preview.contains("[跳过] 条件跳过"), "{preview}");
+    assert!(preview.contains("node --version"), "{preview}");
+    assert!(preview.contains("UAC"), "{preview}");
+    assert!(!directory.join("out").exists(), "预览不应产生副作用");
+}
+
+#[tokio::test]
+async fn runs_flow_with_conditions_and_skips() {
+    let directory = temp_dir("flow-when");
+    let base = directory.display().to_string().replace('\\', "/");
+
+    let content = format!(
+        "schema: 1
+name: 条件流程
+variables:
+  base: \"{base}\"
+  mode: \"on\"
+steps:
+  - name: 创建标记
+    type: mkdir
+    path: ${{base}}/marker
+  - name: 条件执行
+    type: mkdir
+    path: ${{base}}/made
+    when:
+      path: ${{base}}/marker
+  - name: 条件跳过
+    type: mkdir
+    path: ${{base}}/skipped
+    when:
+      path: ${{base}}/nothing
+  - name: 变量命中
+    type: mkdir
+    path: ${{base}}/var-hit
+    when:
+      variable: mode
+      equals: \"on\"
+  - name: 变量不等
+    type: mkdir
+    path: ${{base}}/var-skip
+    when:
+      variable: mode
+      notEquals: \"on\"
+"
+    );
+    let config = flow::parse(&content, "when", None, false);
+    assert!(!config.has_errors(), "{:?}", config.issues);
+
+    let downloads = DownloadClient::new().expect("初始化下载客户端失败");
+    let engine = FlowEngine::new(&downloads, &[]);
+    let queue = TaskQueue::new(None);
+    let (status, snapshot) = queue
+        .run("flow-when", "条件流程", |context| async move {
+            engine.run(&config, &context).await
+        })
+        .await;
+
+    let logs: Vec<&str> = snapshot
+        .logs
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect();
+    assert_eq!(status, TaskStatus::Succeeded, "{logs:?}");
+    assert!(directory.join("made").is_dir(), "条件满足的步骤应执行");
+    assert!(directory.join("var-hit").is_dir(), "变量条件满足应执行");
+    assert!(!directory.join("skipped").exists(), "条件不满足不应创建");
+    assert!(!directory.join("var-skip").exists(), "变量不相等不应创建");
+    assert!(
+        logs.iter()
+            .any(|message| message.contains("跳过步骤「条件跳过」")),
+        "{logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|message| message.contains("跳过步骤「变量不等」")),
+        "{logs:?}"
+    );
+}
+
+#[tokio::test]
+async fn combines_conditions_with_all_and_any() {
+    let directory = temp_dir("flow-combo");
+    let base = directory.display().to_string().replace('\\', "/");
+    fs::write(directory.join("marker.txt"), "ok").unwrap();
+
+    let content = format!(
+        "schema: 1
+name: 组合条件流程
+variables:
+  base: \"{base}\"
+  mode: \"on\"
+steps:
+  - name: 创建标记
+    type: mkdir
+    path: ${{base}}/out
+  - name: 全部满足
+    type: mkdir
+    path: ${{base}}/all-hit
+    when:
+      all:
+        - path: ${{base}}/marker.txt
+        - variable: mode
+          equals: \"on\"
+  - name: 全部不满足
+    type: mkdir
+    path: ${{base}}/all-skip
+    when:
+      all:
+        - path: ${{base}}/marker.txt
+        - path: ${{base}}/missing.txt
+  - name: 任一满足
+    type: mkdir
+    path: ${{base}}/any-hit
+    when:
+      any:
+        - path: ${{base}}/missing.txt
+        - variable: mode
+          equals: \"on\"
+  - name: 任一都不满足
+    type: mkdir
+    path: ${{base}}/any-skip
+    when:
+      any:
+        - path: ${{base}}/missing.txt
+        - variable: mode
+          equals: \"off\"
+  - name: 嵌套组合
+    type: mkdir
+    path: ${{base}}/nested
+    when:
+      any:
+        - all:
+            - variable: mode
+              equals: \"on\"
+            - path: ${{base}}/missing.txt
+        - path: ${{base}}/marker.txt
+"
+    );
+    let config = flow::parse(&content, "combo", None, false);
+    assert!(!config.has_errors(), "{:?}", config.issues);
+
+    let plan = flow::plan(&config);
+    assert_eq!(plan.steps[1].status, PlanStatus::Run, "全部满足应执行");
+    assert_eq!(plan.steps[2].status, PlanStatus::Skip, "全部不满足应跳过");
+    assert_eq!(plan.steps[3].status, PlanStatus::Run, "任一满足应执行");
+    assert_eq!(plan.steps[4].status, PlanStatus::Skip, "任一都不满足应跳过");
+    assert_eq!(plan.steps[5].status, PlanStatus::Run, "嵌套组合应执行");
+    assert!(
+        plan.steps[1].note.contains(" 且 "),
+        "条件描述应包含逻辑与：{}",
+        plan.steps[1].note
+    );
+    assert!(
+        plan.steps[3].note.contains(" 或 "),
+        "条件描述应包含逻辑或：{}",
+        plan.steps[3].note
+    );
+
+    let downloads = DownloadClient::new().expect("初始化下载客户端失败");
+    let engine = FlowEngine::new(&downloads, &[]);
+    let queue = TaskQueue::new(None);
+    let (status, snapshot) = queue
+        .run("flow-combo", "组合条件流程", |context| async move {
+            engine.run(&config, &context).await
+        })
+        .await;
+
+    let logs: Vec<&str> = snapshot
+        .logs
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect();
+    assert_eq!(status, TaskStatus::Succeeded, "{logs:?}");
+    assert!(directory.join("all-hit").is_dir(), "组合条件全部满足应执行");
+    assert!(directory.join("any-hit").is_dir(), "任一条件满足应执行");
+    assert!(directory.join("nested").is_dir(), "嵌套组合应执行");
+    assert!(
+        !directory.join("all-skip").exists(),
+        "全部条件判断应跳过部分不满足的步骤"
+    );
+    assert!(
+        !directory.join("any-skip").exists(),
+        "任一条件都不满足应跳过"
+    );
+    assert!(
+        logs.iter()
+            .any(|message| message.contains("跳过步骤「全部不满足」")),
+        "{logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|message| message.contains("跳过步骤「任一都不满足」")),
+        "{logs:?}"
+    );
+}
+
+#[tokio::test]
+async fn retries_failing_step_before_giving_up() {
+    let directory = temp_dir("flow-retry");
+    let base = directory.display().to_string().replace('\\', "/");
+    let content = format!(
+        "schema: 1
+name: 重试流程
+variables:
+  base: \"{base}\"
+steps:
+  - name: 复制缺失文件
+    type: copy
+    from: ${{base}}/missing.txt
+    to: ${{base}}/out.txt
+    retries: 1
+    retryDelay: 0.01
+"
+    );
+    let config = flow::parse(&content, "retry", None, false);
+    assert!(!config.has_errors(), "{:?}", config.issues);
+
+    let downloads = DownloadClient::new().expect("初始化下载客户端失败");
+    let engine = FlowEngine::new(&downloads, &[]);
+    let queue = TaskQueue::new(None);
+    let (status, snapshot) = queue
+        .run("flow-retry", "重试流程", |context| async move {
+            engine.run(&config, &context).await
+        })
+        .await;
+
+    let logs: Vec<&str> = snapshot
+        .logs
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect();
+    assert_eq!(status, TaskStatus::Failed, "{logs:?}");
+    assert!(
+        logs.iter().any(|message| message.contains("第 1 次重试")),
+        "应记录重试：{logs:?}"
+    );
+    assert!(
+        logs.iter()
+            .any(|message| message.contains("步骤「复制缺失文件」失败")),
+        "{logs:?}"
+    );
+}
+
+#[tokio::test]
+async fn runs_http_step_against_local_server() {
+    use std::io::{Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("绑定本地端口失败");
+    let address = listener.local_addr().expect("读取本地地址失败");
+    std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = listener.accept() {
+            let mut buffer = [0u8; 2048];
+            let _ = stream.read(&mut buffer);
+            let _ = stream.write_all(
+                b"HTTP/1.1 201 Created\r\nContent-Length: 7\r\nConnection: close\r\n\r\ncreated",
+            );
+        }
+    });
+
+    let directory = temp_dir("flow-http");
+    let base = directory.display().to_string().replace('\\', "/");
+    let content = format!(
+        "schema: 1
+name: HTTP 流程
+variables:
+  base: \"{base}\"
+steps:
+  - name: 提交请求
+    type: http
+    url: http://{address}/api
+    method: POST
+    headers:
+      X-Demo: flow
+    body: hello
+    expect: 201
+    dest: ${{base}}/response.txt
+"
+    );
+    let config = flow::parse(&content, "http", None, false);
+    assert!(!config.has_errors(), "{:?}", config.issues);
+
+    let downloads = DownloadClient::new().expect("初始化下载客户端失败");
+    let engine = FlowEngine::new(&downloads, &[]);
+    let queue = TaskQueue::new(None);
+    let (status, snapshot) = queue
+        .run("flow-http", "HTTP 流程", |context| async move {
+            engine.run(&config, &context).await
+        })
+        .await;
+
+    let logs: Vec<&str> = snapshot
+        .logs
+        .iter()
+        .map(|entry| entry.message.as_str())
+        .collect();
+    assert_eq!(status, TaskStatus::Succeeded, "{logs:?}");
+    let saved = fs::read_to_string(directory.join("response.txt")).unwrap();
+    assert_eq!(saved, "created");
+    assert!(
+        logs.iter().any(|message| message.contains("201")),
+        "{logs:?}"
+    );
 }
 
 #[tokio::test]

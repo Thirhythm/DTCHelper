@@ -274,7 +274,7 @@ defaultMirror: npmmirror
 
 ## 自定义流程 YAML
 
-流程文件放在 `%APPDATA%\DTCHelper\flows\`，或在「工具链安装 → 自定义流程」中导入。文件必须包含 `schema: 1`，加载时校验结构、步骤类型、必填字段与变量引用。
+流程文件放在 `%APPDATA%\DTCHelper\flows\`，或在「工具链安装 → 自定义流程」中导入。文件必须包含 `schema: 1`，加载时校验结构、步骤类型、必填字段、变量引用与条件/重试字段；导入时会先展示解析后的步骤、`run` 命令清单与系统级提权提示，确认后才复制。
 
 ```yaml
 schema: 1
@@ -300,6 +300,7 @@ steps:
 | type | 必填字段 | 可选字段 |
 | --- | --- | --- |
 | `download` | `url`、`dest` | — |
+| `http` | `url` | `method`（GET/POST/PUT/PATCH/DELETE/HEAD）、`headers`、`body`、`expect`（`200` 或 `200-299`，默认 2xx）、`timeout`（秒）、`dest`（保存响应体）、`allowFailure` |
 | `extract` | `archive`、`dest` | — |
 | `run` | `command` | `args`、`cwd`、`timeout`（秒）、`allowFailure` |
 | `path` | `action`（add/remove）、`path` | `scope`（user/system） |
@@ -307,6 +308,27 @@ steps:
 | `mkdir` | `path` | — |
 | `copy` | `from`、`to` | — |
 | `delete` | `path` | — |
+
+所有步骤通用可选字段：
+
+- `when`：执行条件。叶子条件为 `path` + `exists`（默认 `true`）或 `variable` + `equals` / `notEquals`；`all`（且）与 `any`（或）可嵌套组合，最多 4 层；条件不满足时跳过该步骤并写入任务日志。
+- `retries`（0–10）与 `retryDelay`（秒，默认 1）：失败后按 1×/2×/4× 指数退避重试，单次等待最长 30 秒。
+
+```yaml
+- name: 仅在本地 Node 环境写入镜像
+  type: env
+  key: NPM_CONFIG_REGISTRY
+  value: https://registry.npmmirror.com
+  when:
+    all:
+      - path: ${TOOLCHAINS}/node
+      - any:
+          - variable: mode
+            equals: "local"
+          - path: ${APPDATA}/npm
+```
+
+运行前会先弹出预览确认：预览解析变量、求值条件，标注「执行 / 跳过 / 异常」与需要 UAC 的步骤，并列出 `run` 命令，全程不产生副作用；命令行可用 `dtc-verify flow <文件> --dry-run` 查看同样的预览。
 
 ### 内置变量
 

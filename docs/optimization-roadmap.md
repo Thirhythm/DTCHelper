@@ -43,7 +43,7 @@
 3. **应用自更新**：目前无更新检查；可读取版本清单 → 下载 → 校验 → 替换 exe。
 4. **远程工具库/配置热更新**：56 个 YAML 随 exe 打包，加工具需发版；可做带签名/版本号的远程 registry，支持社区贡献。
 5. **更多包管理器**：已支持 npm、pnpm、uv、pipx、winget、scoop 与 rustup；检测结果会标注「包管理器（npm）」等来源，可识别并直接接管已有外部安装。后续可把包管理器切换做成安装对话框中的可选安装方式。
-6. **流程能力**：`flow` 可加条件（if/exists）、dry-run 预览、HTTP 步骤、重试；安全上 `run` 步骤 + UAC 提权应在导入时展示命令清单并二次确认。
+6. **流程能力**：已实现。条件步骤（`when.path` + `exists`、`when.variable` + `equals` / `notEquals`）、dry-run 预览（`flow::plan` 与 `dtc-verify flow --dry-run`）、HTTP 步骤（`http`，GET/POST/PUT/PATCH/DELETE/HEAD）、步骤重试（`retries` / `retryDelay`）；导入时展示步骤、`run` 命令清单与 UAC 提权提示并二次确认，运行前同样先预览确认；条件支持 `all`（且）/ `any`（或）嵌套组合（见第二十二节）。后续可支持条件取反与流程变量交互输入。
 7. **平台化细节**：便携模式（exe 同级 data 目录）、PAC / `HTTP_PROXY` 代理（当前仅读 WinINET 静态代理）、国际化（Slint 硬编码中文）、无障碍（Cargo 特性已裁掉 `accessibility`）、托盘常驻。
 
 ## 五、建议顺序
@@ -207,4 +207,30 @@
 - **配置校验**：`registry/parser.rs` 在 `mode: manager` 时校验 `manager` 是否受支持，未知名称直接报错并列出可选项。
 - **检测标注**：`detection.rs` 的来源名称优先匹配工具自身配置的包管理器目录（如 npm 工具的 `%APPDATA%\npm`），再按常见全局目录兜底，显示为「包管理器（npm）」等；外部已安装的工具因此可被识别并直接纳入「已安装 / 可升级」判断。
 - **测试**：新增管理器名称解析、安装包需求判定、命令候选与来源识别、YAML 支持与拒绝未知管理器、内置工具管理器校验、检测来源标注共 8 项测试；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace` 全部通过。
+
+## 二十一、流程能力增强（2026-12-18）
+
+- **条件步骤**：`crates/dtc-core/src/flow.rs` 新增 `FlowCondition`，步骤通过 `when` 声明执行条件：
+  - `when.path` + `when.exists`（默认 `true`）：路径存在 / 不存在时执行；
+  - `when.variable` + `when.equals` / `when.notEquals`：变量值相等 / 不相等时执行；
+  - 校验覆盖 `when` 非映射、缺少 `path` / `variable`、两者同时出现、`exists` 非布尔、缺少 `equals` / `notEquals`、`variable` 未定义；运行时条件不满足写入任务日志「跳过步骤「x」：条件不满足（…）」，条件描述中的变量已展开。
+- **HTTP 步骤**：新增 `http` 类型（`SUPPORTED_TYPES` 扩展到 9 种）：
+  - 字段：`url`（必填）、`method`（GET/POST/PUT/PATCH/DELETE/HEAD，默认 GET）、`headers`、`body`、`expect`（状态码或 `200-299` 范围，默认 2xx）、`timeout`、`dest`（保存响应体）、`allowFailure`；
+  - `win/download.rs` 新增 `DownloadClient::request` 与 `HttpResponse`，复用现有直连 / 系统代理选择与重定向策略，4xx / 5xx 交由 `expect` 判断；
+  - 本机地址（`127.0.0.0/8`、`localhost`、`::1`）改为始终直连，避免系统代理拦截本地接口（该问题会导致本地回环请求失败）。
+- **步骤重试**：`retries`（0–10）与 `retryDelay`（秒，默认 1）对所有步骤类型生效；按 1×/2×/4× 指数退避（单次最长 30 秒），每次重试写任务日志「步骤「x」失败，第 N 次重试」，退避期间保持取消响应；已取消（含 UAC 取消）不重试。
+- **dry-run 预览**：新增 `flow::plan()` 与 `FlowPlan` / `PlannedStep` / `PlanStatus`：解析变量、求值条件、标注「执行 / 跳过 / 异常」与系统级提权步骤（`path` / `env` 且 `scope: system`），汇总 `run` 命令清单，全程不产生副作用；`FlowPlan::preview_text()` 同时供界面确认框与命令行输出。
+- **导入安全确认**：`import_flow` 拆分为 `read_flow`（只读解析校验）与 `save_import`（复制到流程目录）；界面导入时先展示解析后的步骤、`run` 命令清单与 UAC 提示，确认后才复制，导入本身不执行流程。
+- **界面**：`run_selected_flow` 改为先弹出「运行前预览」确认，确认后才启动任务；`ConfirmDialog` 新增 `confirm-accept-text` 属性（运行 / 导入 / 卸载 / 删除）与可滚动内容区（540×420），长预览不再溢出；`Inner` 新增 `pending_flow_run` / `pending_flow_import`，取消或确认时与删除、卸载互斥。
+- **命令行**：`dtc-verify flow <文件> --dry-run` 打印流程预览（解析后的步骤、条件、提权标记与命令清单）后退出，不执行任何步骤。
+- **测试**：新增条件 / HTTP / 重试共 12 项校验用例、预览（条件命中、跳过、提权、命令清单、无副作用）、运行时条件跳过、失败重试日志、本地 HTTP 端到端（201 + 保存响应）、系统代理回环直连共 6 项测试；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace` 全部通过。
+
+## 二十二、流程条件组合（and/or）（2026-12-18）
+
+- **条件模型**：`FlowCondition` 从单一叶子扩展为四类：`Path`、`Variable`，以及 `All(Vec<FlowCondition>)`（`all`，逻辑与）与 `Any(Vec<FlowCondition>)`（`any`，逻辑或）；组合可任意嵌套 `all` / `any`，最大 4 层（`MAX_CONDITION_DEPTH`）。
+- **解析与求值**：`when` 解析改为递归函数 `parse_condition` / `parse_condition_list`；运行时 `evaluate_condition` 对 `all` 短路于首个不成立条件、对 `any` 短路于首个成立条件，子条件解析失败仍按原错误上抛（如未定义变量）。
+- **校验**：`validate` 内联条件检查抽为递归 `validate_condition`，新增「`when.all` / `when.any` 必须是数组」「至少需要一个条件」「每一项必须是键值映射」「叶子条件不能与 all / any 同时使用」「不能同时使用 all 与 any」「嵌套层级过深」等文案；原有叶子条件错误文案保持兼容。
+- **描述**：`resolved_label` 对组合条件输出「（A 且 B）」「（A 或 B）」，嵌套组合自带括号，预览与任务日志可直接阅读。
+- **文档**：README 补充 `all` / `any` 说明与组合示例；本条记录为路线图 §四.6 的后续扩展。
+- **测试**：`validates_conditions_http_and_retries` 增加 7 条组合条件校验用例；新增 `combines_conditions_with_all_and_any` 覆盖预览判定（执行 / 跳过）、`且` / `或` 描述、运行时组合条件执行与跳过日志；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace` 全部通过。
 

@@ -14,6 +14,13 @@ pub type CancelFlag = Arc<dyn Fn() -> bool + Send + Sync>;
 /// 重试回调：参数为已重试次数与失败原因，用于任务日志提示。
 pub type RetryHandler = Arc<dyn Fn(u32, &str) + Send + Sync>;
 
+/// 通用 HTTP 请求结果：状态码与响应体。
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub body: Vec<u8>,
+}
+
 /// 单次下载遇到网络中断时的最大重试次数。
 const MAX_RETRIES: u32 = 3;
 /// 重试基础退避时间，按次数指数增长。
@@ -121,6 +128,10 @@ impl SystemProxy {
             return true;
         }
         let lower = host.to_lowercase();
+        // 本机地址永远直连：代理无法转发回环请求，系统代理也不应拦截本地接口。
+        if lower == "localhost" || lower == "::1" || lower == "[::1]" || lower.starts_with("127.") {
+            return true;
+        }
         for entry in &self.bypass {
             let pattern = entry.to_lowercase();
             if pattern == "<local>" {
@@ -275,6 +286,47 @@ impl DownloadClient {
             return Ok(response.status().as_u16());
         }
         Ok(status)
+    }
+
+    /// 发送任意方法的 HTTP 请求，返回状态码与响应体。
+    ///
+    /// 用于流程中的 `http` 步骤：跟随重定向、按主机复用系统代理；
+    /// 4xx / 5xx 不视为错误，由调用方按期望状态码判断。
+    pub async fn request(
+        &self,
+        url: &str,
+        method: &str,
+        headers: &[(String, String)],
+        body: Option<&str>,
+        timeout: Duration,
+    ) -> Result<HttpResponse, DownloadError> {
+        let method = reqwest::Method::from_bytes(method.to_uppercase().as_bytes())
+            .map_err(|_| DownloadError::Http(format!("不支持的 HTTP 方法：{method}")))?;
+        let mut request = self.client_for(url).request(method, url).timeout(timeout);
+        for (name, value) in headers {
+            let header_name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
+                .map_err(|_| DownloadError::Http(format!("无效的请求头名称：{name}")))?;
+            let header_value = reqwest::header::HeaderValue::from_str(value)
+                .map_err(|_| DownloadError::Http(format!("无效的请求头内容：{name}")))?;
+            request = request.header(header_name, header_value);
+        }
+        if let Some(body) = body {
+            request = request.body(body.to_string());
+        }
+
+        let response = request
+            .send()
+            .await
+            .map_err(|error| self.map_request_error(error, url))?;
+        let status = response.status().as_u16();
+        let bytes = tokio::time::timeout(timeout.max(Duration::from_secs(30)), response.bytes())
+            .await
+            .map_err(|_| DownloadError::Network("读取响应超时".to_string()))?
+            .map_err(|error| self.map_request_error(error, url))?;
+        Ok(HttpResponse {
+            status,
+            body: bytes.to_vec(),
+        })
     }
 
     /// 下载文件到 `destination`，先写入 `.part` 再重命名。
@@ -631,6 +683,22 @@ mod tests {
         assert!(!is_retryable(&DownloadError::Http("HTTP 404".into())));
         assert!(!is_retryable(&DownloadError::Certificate("tls".into())));
         assert!(!is_retryable(&DownloadError::Io("磁盘已满".into())));
+    }
+
+    #[test]
+    fn bypasses_loopback_even_with_proxy() {
+        let proxy = SystemProxy {
+            enabled: true,
+            servers: vec![("http".to_string(), "127.0.0.1:7890".to_string())],
+            bypass: Vec::new(),
+        };
+        assert_eq!(proxy.proxy_for("127.0.0.1"), None);
+        assert_eq!(proxy.proxy_for("localhost"), None);
+        assert_eq!(proxy.proxy_for("[::1]"), None);
+        assert_eq!(
+            proxy.proxy_for("example.com"),
+            Some("127.0.0.1:7890".to_string())
+        );
     }
 
     #[tokio::test]

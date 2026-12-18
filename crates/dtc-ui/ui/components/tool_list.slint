@@ -184,6 +184,7 @@ export component ToolList inherits ListView {
     in property <string> selected-flow-id: "";
     in property <string> selected-flow-name: "";
     in property <string> flow-issues: "";
+    in property <string> flow-notice: "";
     in property <[FlowStepRow]> flow-steps: [];
     in property <bool> flow-runnable: false;
     in property <bool> flow-deletable: false;
@@ -405,6 +406,14 @@ export component ToolList inherits ListView {
                             if root.flow-issues != "" : Text {
                                 text: root.flow-issues;
                                 color: Theme.danger-color;
+                                font-size: 12px;
+                                wrap: word-wrap;
+                                vertical-stretch: 0;
+                            }
+
+                            if root.flow-notice != "" : Text {
+                                text: root.flow-notice;
+                                color: Theme.warning-color;
                                 font-size: 12px;
                                 wrap: word-wrap;
                                 vertical-stretch: 0;

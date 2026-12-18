@@ -144,6 +144,7 @@ export component AppWindow inherits Window {
     in-out property <bool> confirm-visible: false;
     in property <string> confirm-title: "";
     in property <string> confirm-text: "";
+    in-out property <string> confirm-accept-text: "确认";
 
     callback reload();
     callback viewport-resized();
@@ -455,6 +456,7 @@ export component AppWindow inherits Window {
                         selected-flow-id: root.selected-flow-id;
                         selected-flow-name: root.selected-flow-name;
                         flow-issues: root.flow-issues;
+                        flow-notice: root.flow-notice;
                         flow-steps: root.flow-steps;
                         flow-runnable: root.flow-runnable;
                         flow-deletable: root.flow-deletable;
@@ -738,6 +740,7 @@ export component AppWindow inherits Window {
         height: parent.height;
         confirm-title: root.confirm-title;
         confirm-text: root.confirm-text;
+        confirm-accept-text: root.confirm-accept-text;
         accept => {
             root.confirm-accept();
         }

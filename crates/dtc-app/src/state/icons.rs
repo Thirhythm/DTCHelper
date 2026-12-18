@@ -145,6 +145,8 @@ mod tests {
             flows: Vec::new(),
             selected_flow: None,
             pending_flow_delete: None,
+            pending_flow_run: None,
+            pending_flow_import: None,
             flow_notice: String::new(),
             flows_expanded: false,
             home_collapsed: HashSet::new(),

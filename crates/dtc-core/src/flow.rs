@@ -17,7 +17,7 @@ use crate::win::env;
 use crate::win::path_utils;
 use crate::win::paths::DataPaths;
 use crate::win::process::{self, ProcessRequest};
-use crate::yaml::{Map, as_list, as_map, bool_value, text};
+use crate::yaml::{Map, as_list, as_map, bool_value, int_value, string_map, text};
 
 /// 流程校验问题。
 #[derive(Debug, Clone)]
@@ -49,6 +49,100 @@ impl std::fmt::Display for FlowIssue {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str(&self.message)
     }
+}
+
+/// 步骤执行条件：路径存在性与变量值比较。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FlowCondition {
+    /// 路径存在（`exists: true`，默认）或不存在（`exists: false`）。
+    Path { path: String, exists: bool },
+    /// 变量值等于 / 不等于给定值（`equals` / `notEquals`）。
+    Variable {
+        name: String,
+        equals: String,
+        negate: bool,
+    },
+    /// 全部子条件成立（`all`，逻辑与）。
+    All(Vec<FlowCondition>),
+    /// 任一子条件成立（`any`，逻辑或）。
+    Any(Vec<FlowCondition>),
+}
+
+impl FlowCondition {
+    /// 展开变量后的中文描述（无法解析的变量保持原样）。
+    pub fn resolved_label(&self, variables: &[(String, String)]) -> String {
+        match self {
+            Self::Path { path, exists } => {
+                let path = expand_known(path, variables);
+                if *exists {
+                    format!("路径存在：{path}")
+                } else {
+                    format!("路径不存在：{path}")
+                }
+            }
+            Self::Variable {
+                name,
+                equals,
+                negate,
+            } => format!(
+                "变量 {name} {} {}",
+                if *negate { "≠" } else { "=" },
+                expand_known(equals, variables)
+            ),
+            Self::All(items) => format!("（{}）", join_labels(items, " 且 ", variables)),
+            Self::Any(items) => format!("（{}）", join_labels(items, " 或 ", variables)),
+        }
+    }
+}
+
+fn join_labels(items: &[FlowCondition], separator: &str, variables: &[(String, String)]) -> String {
+    items
+        .iter()
+        .map(|item| item.resolved_label(variables))
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+/// `when` 条件支持的最大嵌套层级。
+const MAX_CONDITION_DEPTH: usize = 4;
+
+/// 解析单个条件节点（叶子条件或 `all` / `any` 组合）。
+fn parse_condition(value: &Value) -> Option<FlowCondition> {
+    let map = as_map(Some(value))?;
+    if let Some(children) = map.get("all") {
+        return Some(FlowCondition::All(parse_condition_list(children)?));
+    }
+    if let Some(children) = map.get("any") {
+        return Some(FlowCondition::Any(parse_condition_list(children)?));
+    }
+    if let Some(path) = map.text_non_empty("path") {
+        return Some(FlowCondition::Path {
+            path,
+            exists: bool_value(map.get("exists")).unwrap_or(true),
+        });
+    }
+    let name = map.text_non_empty("variable")?;
+    if let Some(equals) = map.text("equals") {
+        Some(FlowCondition::Variable {
+            name,
+            equals,
+            negate: false,
+        })
+    } else {
+        map.text("notEquals").map(|equals| FlowCondition::Variable {
+            name,
+            equals,
+            negate: true,
+        })
+    }
+}
+
+fn parse_condition_list(value: &Value) -> Option<Vec<FlowCondition>> {
+    let items = as_list(Some(value));
+    if items.is_empty() {
+        return None;
+    }
+    items.iter().map(|item| parse_condition(item)).collect()
 }
 
 /// 单个流程步骤。
@@ -97,6 +191,26 @@ impl FlowStep {
         }
     }
 
+    /// 步骤执行条件；未配置 `when` 或结构非法时返回 None。
+    pub fn condition(&self) -> Option<FlowCondition> {
+        parse_condition(self.arg("when")?)
+    }
+
+    /// 失败后的重试次数（最多 10 次）。
+    pub fn retries(&self) -> u32 {
+        int_value(self.arg("retries")).unwrap_or(0).clamp(0, 10) as u32
+    }
+
+    /// 首次重试的等待秒数（`retryDelay`，默认 1 秒，最多 60 秒）。
+    pub fn retry_delay(&self) -> Duration {
+        let seconds = self
+            .get_number("retryDelay")
+            .filter(|value| *value > 0.0)
+            .unwrap_or(1.0)
+            .min(60.0);
+        Duration::from_secs_f64(seconds)
+    }
+
     /// 详情页展示的步骤摘要。
     pub fn summary(&self) -> String {
         match self.kind.as_str() {
@@ -104,6 +218,13 @@ impl FlowStep {
                 "{} → {}",
                 self.get_string("url").unwrap_or_default(),
                 self.get_string("dest").unwrap_or_default()
+            ),
+            "http" => format!(
+                "{} {}",
+                self.get_string("method")
+                    .map(|method| method.to_uppercase())
+                    .unwrap_or_else(|| "GET".to_string()),
+                self.get_string("url").unwrap_or_default()
             ),
             "extract" => format!(
                 "{} → {}",
@@ -299,6 +420,7 @@ pub fn parse(content: &str, id: &str, file_path: Option<&Path>, builtin: bool) -
 fn default_step_name(kind: &str, index: usize) -> String {
     let label = match kind {
         "download" => "下载",
+        "http" => "HTTP 请求",
         "extract" => "解压",
         "run" => "执行命令",
         "path" => "配置 PATH",
@@ -318,14 +440,18 @@ fn yaml_text(value: &Value) -> String {
 }
 
 /// 支持的步骤类型。
-pub const SUPPORTED_TYPES: [&str; 8] = [
-    "download", "extract", "run", "path", "env", "mkdir", "copy", "delete",
+pub const SUPPORTED_TYPES: [&str; 9] = [
+    "download", "http", "extract", "run", "path", "env", "mkdir", "copy", "delete",
 ];
+
+/// `http` 步骤支持的请求方法。
+pub const HTTP_METHODS: [&str; 6] = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
 
 /// 各步骤的必填字段。
 fn required_args(kind: &str) -> &'static [&'static str] {
     match kind {
         "download" => &["url", "dest"],
+        "http" => &["url"],
         "extract" => &["archive", "dest"],
         "run" => &["command"],
         "path" => &["action", "path"],
@@ -424,7 +550,7 @@ pub fn validate(config: &FlowConfig, raw: Option<&Map>) -> Vec<FlowIssue> {
             }
         }
 
-        if step.kind == "download" {
+        if step.kind == "download" || step.kind == "http" {
             if let Some(url) = step.get_string("url") {
                 let resolved = expand_known(&url, &values);
                 if !resolved.contains("${") {
@@ -435,6 +561,45 @@ pub fn validate(config: &FlowConfig, raw: Option<&Map>) -> Vec<FlowIssue> {
                             step_index,
                         ));
                     }
+                }
+            }
+        }
+
+        if step.kind == "http" {
+            if let Some(method) = step.get_string("method") {
+                if !HTTP_METHODS.contains(&method.to_uppercase().as_str()) {
+                    issues.push(FlowIssue::at(
+                        format!(
+                            "步骤「{}」的 method 只能是 {}",
+                            step.name,
+                            HTTP_METHODS.join(" / ")
+                        ),
+                        step_index,
+                    ));
+                }
+            }
+            if let Some(value) = step.arg("headers") {
+                if as_map(Some(value)).is_none() {
+                    issues.push(FlowIssue::at(
+                        format!("步骤「{}」的 headers 必须是键值映射", step.name),
+                        step_index,
+                    ));
+                }
+            }
+            if let Some(value) = step.arg("expect") {
+                let valid = as_list(Some(value)).iter().all(|item| {
+                    text(Some(item))
+                        .map(|item| expect_span(&item).is_some())
+                        .unwrap_or(false)
+                });
+                if !valid {
+                    issues.push(FlowIssue::at(
+                        format!(
+                            "步骤「{}」的 expect 必须是状态码（如 200）或范围（如 200-299）",
+                            step.name
+                        ),
+                        step_index,
+                    ));
                 }
             }
         }
@@ -468,6 +633,9 @@ pub fn validate(config: &FlowConfig, raw: Option<&Map>) -> Vec<FlowIssue> {
                     ));
                 }
             }
+        }
+
+        if step.kind == "run" || step.kind == "http" {
             if let Some(value) = step.arg("timeout") {
                 let numeric = match value {
                     Value::Number(_) => true,
@@ -483,9 +651,155 @@ pub fn validate(config: &FlowConfig, raw: Option<&Map>) -> Vec<FlowIssue> {
                 }
             }
         }
+
+        if let Some(value) = step.arg("retries") {
+            if int_value(Some(value))
+                .map(|value| value < 0)
+                .unwrap_or(true)
+            {
+                issues.push(FlowIssue::at(
+                    format!("步骤「{}」的 retries 必须是非负整数", step.name),
+                    step_index,
+                ));
+            }
+        }
+
+        if let Some(value) = step.arg("retryDelay") {
+            let numeric = match value {
+                Value::Number(_) => true,
+                other => text(Some(other))
+                    .and_then(|text| text.parse::<f64>().ok())
+                    .is_some(),
+            };
+            if !numeric {
+                issues.push(FlowIssue::at(
+                    format!("步骤「{}」的 retryDelay 必须是数字（秒）", step.name),
+                    step_index,
+                ));
+            }
+        }
+
+        if let Some(value) = step.arg("when") {
+            match as_map(Some(value)) {
+                None => issues.push(FlowIssue::at(
+                    format!("步骤「{}」的 when 必须是键值映射", step.name),
+                    step_index,
+                )),
+                Some(condition) => {
+                    validate_condition(&condition, &step.name, step_index, &known, 0, &mut issues)
+                }
+            }
+        }
     }
 
     issues
+}
+
+/// 递归校验 `when` 条件：叶子条件（path / variable）或 `all` / `any` 组合。
+fn validate_condition(
+    condition: &Map,
+    step_name: &str,
+    step_index: usize,
+    known: &[String],
+    depth: usize,
+    issues: &mut Vec<FlowIssue>,
+) {
+    if depth > MAX_CONDITION_DEPTH {
+        issues.push(FlowIssue::at(
+            format!("步骤「{step_name}」的 when 嵌套层级过深（最多 {MAX_CONDITION_DEPTH} 层）"),
+            step_index,
+        ));
+        return;
+    }
+
+    let has_path = condition.text_non_empty("path").is_some();
+    let has_variable = condition.text_non_empty("variable").is_some();
+    let has_all = condition.contains("all");
+    let has_any = condition.contains("any");
+    let leaf = has_path || has_variable;
+    let group = has_all || has_any;
+
+    if has_path && has_variable {
+        issues.push(FlowIssue::at(
+            format!("步骤「{step_name}」的 when 不能同时设置 path 与 variable"),
+            step_index,
+        ));
+    }
+    if leaf && group {
+        issues.push(FlowIssue::at(
+            format!("步骤「{step_name}」的 when 不能与 all / any 组合同时使用"),
+            step_index,
+        ));
+    }
+    if has_all && has_any {
+        issues.push(FlowIssue::at(
+            format!("步骤「{step_name}」的 when 不能同时使用 all 与 any"),
+            step_index,
+        ));
+    }
+    if !leaf && !group {
+        issues.push(FlowIssue::at(
+            format!("步骤「{step_name}」的 when 需要 path 或 variable（或 all / any 组合）"),
+            step_index,
+        ));
+    }
+
+    if has_path {
+        if let Some(value) = condition.get("exists") {
+            if bool_value(Some(value)).is_none() {
+                issues.push(FlowIssue::at(
+                    format!("步骤「{step_name}」的 when.exists 必须是 true 或 false"),
+                    step_index,
+                ));
+            }
+        }
+    }
+    if has_variable {
+        let name = condition.text_non_empty("variable").unwrap_or_default();
+        if condition.text("equals").is_none() && condition.text("notEquals").is_none() {
+            issues.push(FlowIssue::at(
+                format!("步骤「{step_name}」的 when 需要 equals 或 notEquals"),
+                step_index,
+            ));
+        }
+        if !known.iter().any(|item| item == &name) {
+            issues.push(FlowIssue::at(
+                format!("步骤「{step_name}」的 when.variable 引用了未定义的变量：{name}"),
+                step_index,
+            ));
+        }
+    }
+
+    for key in ["all", "any"] {
+        let Some(value) = condition.get(key) else {
+            continue;
+        };
+        let Value::Sequence(items) = value else {
+            issues.push(FlowIssue::at(
+                format!("步骤「{step_name}」的 when.{key} 必须是数组"),
+                step_index,
+            ));
+            continue;
+        };
+        if items.is_empty() {
+            issues.push(FlowIssue::at(
+                format!("步骤「{step_name}」的 when.{key} 至少需要一个条件"),
+                step_index,
+            ));
+            continue;
+        }
+        for item in items {
+            match as_map(Some(item)) {
+                Some(child) => {
+                    validate_condition(&child, step_name, step_index, known, depth + 1, issues)
+                }
+                None => issues.push(FlowIssue::at(
+                    format!("步骤「{step_name}」的 when.{key} 的每一项必须是键值映射"),
+                    step_index,
+                )),
+            }
+        }
+    }
 }
 
 fn is_valid_variable_name(name: &str) -> bool {
@@ -568,6 +882,235 @@ fn collect_strings(value: &Value) -> Vec<String> {
         Value::Tagged(tagged) => collect_strings(&tagged.value),
         _ => Vec::new(),
     }
+}
+
+/// 预览中单个步骤的行为。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PlanStatus {
+    /// 条件满足，运行时会执行。
+    Run,
+    /// 条件不满足，运行时会跳过。
+    Skip,
+    /// 变量或条件无法解析，运行时大概率失败。
+    Failed,
+}
+
+/// dry-run 预览的单步结果。
+#[derive(Debug, Clone)]
+pub struct PlannedStep {
+    pub index: usize,
+    pub name: String,
+    pub kind: String,
+    pub summary: String,
+    pub status: PlanStatus,
+    pub note: String,
+    /// 系统级 PATH / 环境变量修改，运行时需要 UAC 提权。
+    pub elevated: bool,
+}
+
+/// dry-run 预览：解析变量、求值条件，但不产生任何副作用。
+#[derive(Debug, Clone, Default)]
+pub struct FlowPlan {
+    pub steps: Vec<PlannedStep>,
+    pub needs_elevation: bool,
+    /// `run` 步骤解析后的命令，导入/运行前用于展示。
+    pub commands: Vec<String>,
+    pub error: Option<String>,
+}
+
+impl FlowPlan {
+    /// 对话确认框与命令行共用的中文预览文本。
+    pub fn preview_text(&self) -> String {
+        let mut lines: Vec<String> = Vec::with_capacity(self.steps.len() * 2);
+        for step in &self.steps {
+            let marker = match step.status {
+                PlanStatus::Run => "执行",
+                PlanStatus::Skip => "跳过",
+                PlanStatus::Failed => "异常",
+            };
+            let mut line = format!(
+                "{}. [{}] {}（{}）",
+                step.index + 1,
+                marker,
+                step.name,
+                step.kind
+            );
+            if step.elevated {
+                line.push_str(" · 需要管理员权限");
+            }
+            lines.push(line);
+            if !step.summary.is_empty() {
+                lines.push(format!("   {}", step.summary));
+            }
+            if !step.note.is_empty() {
+                lines.push(format!("   {}", step.note));
+            }
+        }
+        let mut text = lines.join("\n");
+        if let Some(error) = &self.error {
+            text.push_str(&format!("\n\n{error}"));
+        }
+        if !self.commands.is_empty() {
+            text.push_str("\n\n将执行的命令：");
+            for command in &self.commands {
+                text.push_str(&format!("\n· {command}"));
+            }
+        }
+        if self.needs_elevation {
+            text.push_str("\n\n包含系统级修改，运行时将请求管理员权限（UAC）。");
+        }
+        text
+    }
+}
+
+/// 生成流程 dry-run 预览：不下载、不执行命令、不修改系统。
+pub fn plan(flow: &FlowConfig) -> FlowPlan {
+    if flow.has_errors() {
+        return FlowPlan {
+            error: Some(format!("流程校验失败：{}", flow.error_text())),
+            ..FlowPlan::default()
+        };
+    }
+
+    let mut variables = builtin_variables();
+    variables.extend(flow.variables.clone());
+
+    let mut result = FlowPlan::default();
+    for (index, step) in flow.steps.iter().enumerate() {
+        let (summary, unresolved) = plan_summary(step, &variables);
+        let mut planned = PlannedStep {
+            index,
+            name: step.name.clone(),
+            kind: step.kind.clone(),
+            summary,
+            status: PlanStatus::Run,
+            note: String::new(),
+            elevated: step_is_elevated(step),
+        };
+        if unresolved {
+            planned.status = PlanStatus::Failed;
+            planned.note = "存在无法解析的变量".to_string();
+        }
+        if let Some(condition) = step.condition() {
+            match evaluate_condition(&condition, &variables) {
+                Ok(true) => {
+                    planned.note = format!("条件满足：{}", condition.resolved_label(&variables))
+                }
+                Ok(false) => {
+                    planned.status = PlanStatus::Skip;
+                    planned.note = format!("条件不满足：{}", condition.resolved_label(&variables));
+                }
+                Err(error) => {
+                    planned.status = PlanStatus::Failed;
+                    planned.note = error.message;
+                }
+            }
+        }
+        if planned.elevated {
+            result.needs_elevation = true;
+        }
+        if step.kind == "run" {
+            result.commands.push(planned.summary.clone());
+        }
+        result.steps.push(planned);
+    }
+    result
+}
+
+fn plan_summary(step: &FlowStep, variables: &[(String, String)]) -> (String, bool) {
+    let resolved = FlowStep {
+        kind: step.kind.clone(),
+        name: step.name.clone(),
+        args: step
+            .args
+            .iter()
+            .map(|(key, value)| (key.clone(), expand_value(value, variables)))
+            .collect(),
+    };
+    let summary = resolved.summary();
+    let unresolved = summary.contains("${");
+    (summary, unresolved)
+}
+
+fn expand_value(value: &Value, variables: &[(String, String)]) -> Value {
+    match value {
+        Value::String(text) => Value::String(expand_known(text, variables)),
+        Value::Sequence(items) => Value::Sequence(
+            items
+                .iter()
+                .map(|item| expand_value(item, variables))
+                .collect(),
+        ),
+        Value::Mapping(mapping) => Value::Mapping(
+            mapping
+                .iter()
+                .map(|(key, item)| (key.clone(), expand_value(item, variables)))
+                .collect(),
+        ),
+        Value::Tagged(_) => value.clone(),
+        other => other.clone(),
+    }
+}
+
+fn step_is_elevated(step: &FlowStep) -> bool {
+    matches!(step.kind.as_str(), "path" | "env")
+        && step.get_string("scope").as_deref() == Some("system")
+}
+
+fn evaluate_condition(
+    condition: &FlowCondition,
+    variables: &[(String, String)],
+) -> Result<bool, TaskError> {
+    match condition {
+        FlowCondition::Path { path, exists } => {
+            let resolved = resolve(path, variables)?;
+            let normalized = path_utils::normalize(&resolved);
+            Ok(Path::new(&normalized).exists() == *exists)
+        }
+        FlowCondition::Variable {
+            name,
+            equals,
+            negate,
+        } => {
+            let value = variables
+                .iter()
+                .rev()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.clone())
+                .ok_or_else(|| TaskError::failed(format!("未定义的变量：{name}")))?;
+            let expected = resolve(equals, variables)?;
+            let same = value.trim() == expected.trim();
+            Ok(if *negate { !same } else { same })
+        }
+        FlowCondition::All(items) => {
+            for item in items {
+                if !evaluate_condition(item, variables)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        FlowCondition::Any(items) => {
+            for item in items {
+                if evaluate_condition(item, variables)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+    }
+}
+
+/// 解析期望状态码：`200` 或 `200-299`。
+fn expect_span(value: &str) -> Option<(u16, u16)> {
+    let value = value.trim();
+    if let Some((low, high)) = value.split_once('-') {
+        let low = low.trim().parse::<u16>().ok()?;
+        let high = high.trim().parse::<u16>().ok()?;
+        return (low <= high).then_some((low, high));
+    }
+    let code = value.parse::<u16>().ok()?;
+    Some((code, code))
 }
 
 /// 内置流程样例（与 Flutter 版一致）。
@@ -693,8 +1236,8 @@ pub fn load_flows(directory: &Path) -> Vec<FlowConfig> {
     flows
 }
 
-/// 导入流程文件：校验通过后复制到流程目录，返回新流程。
-pub fn import_flow(source: &Path, directory: &Path) -> Result<FlowConfig, String> {
+/// 读取并校验流程文件，供导入前预览（不复制）。
+pub fn read_flow(source: &Path) -> Result<FlowConfig, String> {
     let content = std::fs::read_to_string(source).map_err(|error| format!("读取失败：{error}"))?;
     let parsed = parse(&content, &source.display().to_string(), Some(source), false);
     if parsed.has_errors() {
@@ -706,16 +1249,32 @@ pub fn import_flow(source: &Path, directory: &Path) -> Result<FlowConfig, String
             .collect();
         return Err(format!("流程文件校验失败：\n{}", details.join("\n")));
     }
+    Ok(parsed)
+}
 
+/// 把已校验的流程文件复制到流程目录，返回导入后的流程。
+pub fn save_import(
+    source: &Path,
+    flow: &FlowConfig,
+    directory: &Path,
+) -> Result<FlowConfig, String> {
     std::fs::create_dir_all(directory).map_err(|error| format!("创建流程目录失败：{error}"))?;
-    let target = unique_target(directory, &parsed.name);
+    let target = unique_target(directory, &flow.name);
     std::fs::copy(source, &target).map_err(|error| format!("复制流程文件失败：{error}"))?;
+    let content =
+        std::fs::read_to_string(&target).map_err(|error| format!("读取导入文件失败：{error}"))?;
     Ok(parse(
         &content,
         &target.display().to_string(),
         Some(&target),
         false,
     ))
+}
+
+/// 导入流程文件：校验通过后复制到流程目录，返回新流程。
+pub fn import_flow(source: &Path, directory: &Path) -> Result<FlowConfig, String> {
+    let flow = read_flow(source)?;
+    save_import(source, &flow, directory)
 }
 
 /// 删除用户流程文件；内置样例不可删除。
@@ -808,15 +1367,49 @@ impl<'a> FlowEngine<'a> {
             );
             context.log(format!("▶ [{}] {}（{}）", index + 1, step.name, step.kind));
 
-            match self
-                .run_step(step, &variables, &runtime_environment, context, base, span)
-                .await
-            {
-                Ok(()) => {}
-                Err(error) if error.canceled => return Err(error),
-                Err(error) => {
-                    context.error(format!("步骤「{}」失败：{}", step.name, error));
-                    return Err(error);
+            if let Some(condition) = step.condition() {
+                match evaluate_condition(&condition, &variables) {
+                    Ok(true) => context.log(format!(
+                        "条件满足：{}",
+                        condition.resolved_label(&variables)
+                    )),
+                    Ok(false) => {
+                        context.log(format!(
+                            "跳过步骤「{}」：条件不满足（{}）",
+                            step.name,
+                            condition.resolved_label(&variables)
+                        ));
+                        continue;
+                    }
+                    Err(error) => {
+                        context.error(format!("步骤「{}」的条件无法求值：{}", step.name, error));
+                        return Err(error);
+                    }
+                }
+            }
+
+            let retries = step.retries();
+            let mut attempt: u32 = 0;
+            loop {
+                match self
+                    .run_step(step, &variables, &runtime_environment, context, base, span)
+                    .await
+                {
+                    Ok(()) => break,
+                    Err(error) if error.canceled => return Err(error),
+                    Err(error) => {
+                        if attempt >= retries {
+                            context.error(format!("步骤「{}」失败：{}", step.name, error));
+                            return Err(error);
+                        }
+                        attempt += 1;
+                        context.warning(format!(
+                            "步骤「{}」失败，第 {attempt} 次重试：{error}",
+                            step.name
+                        ));
+                        sleep_with_cancel(retry_backoff(step.retry_delay(), attempt), context)
+                            .await?;
+                    }
                 }
             }
         }
@@ -874,6 +1467,91 @@ impl<'a> FlowEngine<'a> {
                     .await
                     .map_err(TaskError::from)?;
                 context.success(format!("已下载 {destination}"));
+                Ok(())
+            }
+            "http" => {
+                let url = resolve(
+                    step.get_string("url").unwrap_or_default().as_str(),
+                    variables,
+                )?;
+                let method = step
+                    .get_string("method")
+                    .unwrap_or_else(|| "GET".to_string())
+                    .to_uppercase();
+                let (raw_headers, invalid) = string_map(step.arg("headers"));
+                if let Some(name) = invalid.first() {
+                    return Err(TaskError::failed(format!("请求头 {name} 的取值必须是文本")));
+                }
+                let mut headers = Vec::with_capacity(raw_headers.len());
+                for (name, value) in raw_headers {
+                    headers.push((name, resolve(&value, variables)?));
+                }
+                let body = match step.get_string("body") {
+                    Some(value) => Some(resolve(&value, variables)?),
+                    None => None,
+                };
+                let destination = match step.get_string("dest") {
+                    Some(value) => Some(path_utils::normalize(&resolve(&value, variables)?)),
+                    None => None,
+                };
+                let timeout =
+                    Duration::from_secs(step.get_number("timeout").unwrap_or(60.0).max(1.0) as u64);
+                let allow_failure = step.get_bool("allowFailure", false);
+                let expected = step.get_string_list("expect");
+
+                context.log(format!("请求 {method} {url}"));
+                let response = self
+                    .downloads
+                    .request(&url, &method, &headers, body.as_deref(), timeout)
+                    .await
+                    .map_err(TaskError::from)?;
+                context.log(format!("响应状态码：{}", response.status));
+
+                let expected_text = if expected.is_empty() {
+                    "2xx".to_string()
+                } else {
+                    expected.join("、")
+                };
+                let matched = if expected.is_empty() {
+                    (200..300).contains(&response.status)
+                } else {
+                    expected
+                        .iter()
+                        .filter_map(|item| expect_span(item))
+                        .any(|(low, high)| response.status >= low && response.status <= high)
+                };
+                if !matched {
+                    let message = format!(
+                        "HTTP 状态码 {} 不在期望范围（{expected_text}）",
+                        response.status
+                    );
+                    if allow_failure {
+                        context.warning(format!("{message}（allowFailure=true，继续执行）"));
+                    } else {
+                        return Err(TaskError::failed(message));
+                    }
+                } else {
+                    context.success("HTTP 请求成功");
+                }
+
+                match destination {
+                    Some(destination) => {
+                        if let Some(parent) = Path::new(&destination).parent() {
+                            std::fs::create_dir_all(parent)?;
+                        }
+                        std::fs::write(&destination, &response.body)?;
+                        context.success(format!("已保存响应到 {destination}"));
+                    }
+                    None => {
+                        if !response.body.is_empty() {
+                            let preview: String = String::from_utf8_lossy(&response.body)
+                                .chars()
+                                .take(800)
+                                .collect();
+                            context.log(preview);
+                        }
+                    }
+                }
                 Ok(())
             }
             "extract" => {
@@ -1043,6 +1721,24 @@ impl<'a> FlowEngine<'a> {
         }
         result
     }
+}
+
+/// 第 `attempt` 次重试的等待时长：以 `retryDelay` 为基数指数增长，单次最长 30 秒。
+fn retry_backoff(base: Duration, attempt: u32) -> Duration {
+    let factor = 2_u32.saturating_pow(attempt.saturating_sub(1).min(5));
+    base.saturating_mul(factor).min(Duration::from_secs(30))
+}
+
+/// 分段等待退避时长，期间保持对取消操作的响应。
+async fn sleep_with_cancel(duration: Duration, context: &TaskContext) -> Result<(), TaskError> {
+    const STEP: Duration = Duration::from_millis(100);
+    let mut waited = Duration::ZERO;
+    while waited < duration {
+        context.check_canceled()?;
+        tokio::time::sleep(STEP).await;
+        waited += STEP;
+    }
+    Ok(())
 }
 
 fn scope_of(value: Option<&str>) -> crate::models::InstallScope {

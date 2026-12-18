@@ -4,12 +4,32 @@ use super::*;
 
 impl App {
     pub(super) fn confirm_accept(&self) {
-        let pending_flow = self
+        let (pending_flow_run, pending_flow_import, pending_flow_delete) = self
             .inner
             .lock()
-            .ok()
-            .and_then(|mut inner| inner.pending_flow_delete.take());
-        if let Some(id) = pending_flow {
+            .map(|mut inner| {
+                (
+                    inner.pending_flow_run.take(),
+                    inner.pending_flow_import.take(),
+                    inner.pending_flow_delete.take(),
+                )
+            })
+            .unwrap_or((None, None, None));
+        if let Some(id) = pending_flow_run {
+            if let Some(ui) = self.ui.upgrade() {
+                ui.set_confirm_visible(false);
+            }
+            self.start_flow_by_id(&id);
+            return;
+        }
+        if let Some(source) = pending_flow_import {
+            if let Some(ui) = self.ui.upgrade() {
+                ui.set_confirm_visible(false);
+            }
+            self.confirm_flow_import(&source);
+            return;
+        }
+        if let Some(id) = pending_flow_delete {
             if let Some(ui) = self.ui.upgrade() {
                 ui.set_confirm_visible(false);
             }
@@ -48,10 +68,14 @@ impl App {
 
         if let Ok(mut inner) = self.inner.lock() {
             inner.pending_uninstall = Some((tool_id.to_string(), scope, version));
+            inner.pending_flow_run = None;
+            inner.pending_flow_import = None;
+            inner.pending_flow_delete = None;
         }
         if let Some(ui) = self.ui.upgrade() {
             ui.set_confirm_title(SharedString::from(format!("卸载 {name}")));
             ui.set_confirm_text(SharedString::from(text));
+            ui.set_confirm_accept_text(SharedString::from("卸载"));
             ui.set_confirm_visible(true);
         }
     }

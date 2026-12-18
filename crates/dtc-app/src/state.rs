@@ -178,6 +178,10 @@ struct Inner {
     flows: Vec<FlowConfig>,
     selected_flow: Option<String>,
     pending_flow_delete: Option<String>,
+    /// 等待确认后运行的流程 id（运行前预览）。
+    pending_flow_run: Option<String>,
+    /// 等待确认后导入的流程文件。
+    pending_flow_import: Option<PathBuf>,
     flow_notice: String,
     flows_expanded: bool,
     home_collapsed: HashSet<String>,
@@ -234,6 +238,8 @@ impl App {
             flows: Vec::new(),
             selected_flow: None,
             pending_flow_delete: None,
+            pending_flow_run: None,
+            pending_flow_import: None,
             flow_notice: String::new(),
             flows_expanded: false,
             home_collapsed: HashSet::new(),
@@ -424,6 +430,8 @@ impl App {
             if let Ok(mut inner) = app.inner.lock() {
                 inner.pending_uninstall = None;
                 inner.pending_flow_delete = None;
+                inner.pending_flow_run = None;
+                inner.pending_flow_import = None;
             }
         });
 

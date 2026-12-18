@@ -81,7 +81,7 @@ fn usage() {
     println!("  plan [工具 id]     计算各工具安装包地址（不下载）");
     println!("  task               验证任务队列的日志、进度与取消");
     println!("  flows              校验内置流程样例与用户流程");
-    println!("  flow <文件>        运行指定 YAML 流程（会执行其中的步骤）");
+    println!("  flow <文件> [--dry-run]  运行指定 YAML 流程；--dry-run 仅预览不执行");
     println!("  matrix [工具 id] [--probe]  全量工具矩阵回归（依赖引用、版本解析、地址可达性）");
     println!("  health             环境体检：PATH、版本目录、入口联接与失效环境变量");
     println!("  all                执行除下载外的全部检查");
@@ -830,7 +830,12 @@ async fn check_flows() -> i32 {
 
 async fn check_flow(arguments: &[String]) -> i32 {
     println!("== 流程执行 ==");
-    let Some(path) = arguments.get(1) else {
+    let dry_run = arguments.iter().any(|argument| argument == "--dry-run");
+    let Some(path) = arguments
+        .iter()
+        .skip(1)
+        .find(|argument| !argument.starts_with("--"))
+    else {
         println!("缺少流程文件路径");
         return 2;
     };
@@ -859,6 +864,19 @@ async fn check_flow(arguments: &[String]) -> i32 {
         return 1;
     }
     report("流程校验", true, &format!("{} 个步骤", config.steps.len()));
+
+    if dry_run {
+        let plan = flow::plan(&config);
+        for line in plan.preview_text().lines() {
+            println!("  {line}");
+        }
+        report(
+            "流程预览",
+            plan.error.is_none(),
+            &format!("{} 个步骤（未执行）", plan.steps.len()),
+        );
+        return if plan.error.is_none() { 0 } else { 1 };
+    }
 
     let registry = ToolRegistry::load(&assets_dir(), None);
     let tools = registry.tools().to_vec();
