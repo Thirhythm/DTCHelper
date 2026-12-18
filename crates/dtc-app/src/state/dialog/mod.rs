@@ -329,7 +329,7 @@ impl App {
                     return;
                 }
             }
-            let result = match DownloadClient::new() {
+            let result = match app.download_client() {
                 Ok(downloads) => downloads.probe(&target, Duration::from_secs(6)).await,
                 Err(error) => Err(error),
             };

@@ -291,11 +291,13 @@ impl App {
                 let inner = app.inner.clone();
                 let title = format!("安装 {}（{}）", tool.name, scope_name(scope));
                 let task_tool = tool.clone();
+                let client_app = app.clone();
 
                 let (_status, _snapshot) = app
                     .queue
                     .run(&tool.id, &title, move |context| async move {
-                        let downloads = DownloadClient::new()
+                        let downloads = client_app
+                            .download_client()
                             .map_err(|error| TaskError::failed(error.to_string()))?;
                         let mirror_order = inner
                             .lock()

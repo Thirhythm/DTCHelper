@@ -148,6 +148,7 @@ export component AppWindow inherits Window {
     callback reload();
     callback viewport-resized();
     callback open-install-page();
+    callback install-page-opened();
     callback install-requested(string);
     callback open-directory(string);
     callback uninstall-requested(string);
@@ -235,6 +236,7 @@ export component AppWindow inherits Window {
                     selected: root.page == 1;
                     clicked => {
                         root.page = 1;
+                        root.install-page-opened();
                     }
                 }
 

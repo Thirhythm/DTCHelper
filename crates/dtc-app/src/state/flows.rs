@@ -44,10 +44,12 @@ impl App {
                 .insert(task_id.clone(), RetryAction::Flow(flow.id.clone()));
         }
         self.runtime.spawn(async move {
+            let client_app = app.clone();
             let (_status, _snapshot) = app
                 .queue
                 .run(&task_id, &title, move |context| async move {
-                    let downloads = DownloadClient::new()
+                    let downloads = client_app
+                        .download_client()
                         .map_err(|error| TaskError::failed(error.to_string()))?;
                     let engine = FlowEngine::new(&downloads, &tools);
                     engine.run(&flow_for_task, &context).await

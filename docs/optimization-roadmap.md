@@ -22,7 +22,7 @@
 ## 二、正确性与体验
 
 1. **“可升级”依赖静态 YAML**：已实现。`detection.rs` 优先使用在线最新版本比较；在线结果按工具 id + 镜像地址写入 `version_cache.json`（TTL 6 小时），过期或缺失时后台刷新，失败回退配置里的 `version.fallback`。
-2. **版本列表无缓存**：每次打开安装对话框、切换镜像都会重新请求网络，且每次新建 `DownloadClient`。建议加内存/磁盘 TTL 缓存与预取。
+2. **版本列表缓存与预取**：已实现。`version_cache.rs` 新增 `VersionListCache`（内存 + `version_list_cache.json`，TTL 6 小时），按「工具 id + 镜像 id + 规范化镜像地址」保存版本与下载地址；打开安装对话框、切换镜像、加载依赖版本列表时优先命中缓存，手动刷新仍绕过缓存重新请求并覆盖；进入安装页后后台分批（每批 4 个）预取带版本列表工具的默认镜像列表，已有新鲜缓存或预取进行中时跳过；应用内共享同一个 `DownloadClient`。
 3. **图标启动即下载**：启动时对未缓存工具批量发请求（当前 56 个）。建议延后到进入安装页或空闲时，或内嵌热门图标。
 4. **工具列表搜索/筛选**：已实现。首页与安装页新增搜索栏（`components/search_bar.slint`），按名称、标识、描述与分类匹配；安装页支持「仅已安装」筛选与「按名称排序」，搜索时自动展开命中分类，无匹配时显示空状态提示。
 5. **多版本并存与切换**：`prune_versions` 强制只保留一个版本；对 JDK / Node / Python 用户，多版本 + 切换 `current` 联接是刚需，也能顺带支持“回滚到上一版本”。
@@ -157,3 +157,11 @@
 - **提权重试**：`crates/dtc-app/src/state/tasks.rs` 新增 `elevated_step`；仅当安装步骤为用户级、工具配置了系统级 `installer`（且具备系统级安装包或镜像覆盖）或 `rustup` 管理器时可用，切换为 `InstallScope::System` 并丢弃只对原范围有效的 `download_url`，由现有安装编排触发 UAC；便携式与 npm 全局安装不提供提权。`retry-task` 新增模式 `2` 对应提权重试。
 - **界面**：`crates/dtc-ui/ui/components/task_center.slint` 与 `app.slint` 新增 `selected-task-can-elevate-retry`、`selected-task-recommended-action`、`selected-task-recommendation` 属性及「提权重试」按钮。
 - **测试**：新增错误类型推荐映射、失败任务记录 `error_kind`、用户级步骤提权转换（node / rustup 支持，便携式与 npm 不支持，已系统级不再提供）与按错误类型/能力解析推荐动作共 4 项测试；`cargo fmt --check`、`clippy -D warnings` 与全部测试通过。
+
+## 十六、版本列表缓存与预取（2026-12-18）
+
+- **缓存模块**：`crates/dtc-core/src/version_cache.rs` 新增 `VersionListCache`，以「工具 id + 镜像 id + 规范化镜像基础地址」为键，将版本列表及 `downloadUrl` 写入 `version_list_cache.json`（默认 TTL 6 小时）；命中新鲜缓存不再请求网络，空列表不写入缓存，文件损坏或缺字段按空缓存处理，写入采用临时文件改名。新增 `list_versions_cached`（优先缓存，未命中后请求并写入）与 `list_versions_refresh`（绕过缓存强制刷新并覆盖）。
+- **对话框加载**：`crates/dtc-app/src/state/dialog/versions.rs` 打开对话框、切换镜像与加载依赖版本列表时优先读取缓存，命中后立即展示；版本列表刷新按钮改为强制刷新，仍用请求序号与对话框代次丢弃过期结果。
+- **预取**：`crates/dtc-app/src/state/versions.rs` 新增 `prefetch_version_lists`，进入安装页（侧边栏新增 `install-page-opened` 回调，首页「去安装」沿用 `open-install-page`）后为带版本列表且支持版本选择的工具按默认镜像分批（每批 4 个）预取，已有新鲜缓存或预取进行中时跳过。
+- **共享下载客户端**：`App` 持有惰性初始化的 `Arc<DownloadClient>`，版本列表加载、自定义镜像探测、最新版本刷新、图标下载、流程与安装任务统一复用，不再每次新建连接池。
+- **测试**：新增版本列表缓存 TTL 过期与磁盘持久化、损坏文件容错与按镜像隔离、缓存复用与强制刷新覆盖共 3 项测试；`cargo fmt --check`、`clippy -D warnings` 与全部测试通过。

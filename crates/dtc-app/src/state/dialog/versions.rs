@@ -1,10 +1,21 @@
-//! 安装对话框：主工具与依赖的版本列表异步加载。
+//! 安装对话框：主工具与依赖的版本列表异步加载（带内存/磁盘 TTL 缓存）。
 
 use super::*;
 
+use dtc_core::version_cache::{list_cache_key, list_versions_cached, list_versions_refresh};
+
 impl App {
-    /// 重新拉取主工具的版本列表；请求序号丢弃过期结果。
+    /// 加载主工具版本列表；命中缓存时立即显示，否则异步请求。
     pub(in crate::state) fn reload_dialog_versions(&self) {
+        self.load_main_versions(false);
+    }
+
+    /// 忽略缓存重新拉取主工具版本列表。
+    pub(in crate::state) fn refresh_dialog_versions(&self) {
+        self.load_main_versions(true);
+    }
+
+    fn load_main_versions(&self, force: bool) {
         let plan = {
             let Ok(inner) = self.inner.lock() else {
                 return;
@@ -23,6 +34,13 @@ impl App {
             (tool, mirror_id, base_url, custom_empty, pending.generation)
         };
         let (tool, mirror_id, base_url, custom_empty, generation) = plan;
+        let cached = if custom_empty || force {
+            None
+        } else {
+            self.version_list_cache
+                .fresh(&list_cache_key(&tool.id, &mirror_id, &base_url))
+        };
+        let had_cache = cached.is_some();
 
         let request_id = {
             let Ok(mut inner) = self.inner.lock() else {
@@ -31,31 +49,53 @@ impl App {
             let Some(pending) = inner.pending.as_mut() else {
                 return;
             };
+            pending.version_request += 1;
             if custom_empty {
                 pending.versions.clear();
                 pending.version_index = 0;
                 pending.versions_loading = false;
                 pending.version_error.clear();
             } else {
-                pending.version_request += 1;
-                pending.versions_loading = true;
-                pending.version_error.clear();
                 pending.version_index = 0;
+                pending.version_error.clear();
+                if let Some(entries) = cached {
+                    pending.versions = entries;
+                    pending.versions_loading = false;
+                } else {
+                    pending.versions_loading = true;
+                }
             }
             pending.version_request
         };
         self.refresh_dialog();
-        if custom_empty {
+        if custom_empty || had_cache {
             return;
         }
 
         let app = self.clone();
         let has_version_list = tool.has_version_list();
         self.runtime.spawn(async move {
-            let entries = match DownloadClient::new() {
+            let entries = match app.download_client() {
                 Ok(downloads) => {
-                    let resolver = VersionResolver::new(&downloads);
-                    resolver.list_versions(&tool, &mirror_id, &base_url).await
+                    if force {
+                        list_versions_refresh(
+                            &downloads,
+                            &app.version_list_cache,
+                            &tool,
+                            &mirror_id,
+                            &base_url,
+                        )
+                        .await
+                    } else {
+                        list_versions_cached(
+                            &downloads,
+                            &app.version_list_cache,
+                            &tool,
+                            &mirror_id,
+                            &base_url,
+                        )
+                        .await
+                    }
                 }
                 Err(_) => Vec::new(),
             };
@@ -80,7 +120,7 @@ impl App {
 
     /// 拉取依赖工具的版本列表；依赖使用各自的默认下载源。
     pub(super) fn load_dependency_versions(&self, index: usize) {
-        let (tool, generation) = {
+        let job = {
             let Ok(mut inner) = self.inner.lock() else {
                 return;
             };
@@ -95,19 +135,40 @@ impl App {
                 dependency.loading = false;
                 return;
             }
-            (dependency.tool.clone(), generation)
+            let mirror = dependency.tool.default_mirror();
+            let cached = self.version_list_cache.fresh(&list_cache_key(
+                &dependency.tool.id,
+                &mirror.id,
+                &mirror.base_url,
+            ));
+            if let Some(entries) = cached {
+                dependency.versions = entries;
+                dependency.version_index = 0;
+                dependency.loading = false;
+                dependency.error.clear();
+                None
+            } else {
+                Some((dependency.tool.clone(), mirror, generation))
+            }
+        };
+        let Some((tool, mirror, generation)) = job else {
+            self.refresh_dialog();
+            return;
         };
 
         let app = self.clone();
         let has_version_list = tool.has_version_list();
-        let mirror = tool.default_mirror();
         self.runtime.spawn(async move {
-            let entries = match DownloadClient::new() {
+            let entries = match app.download_client() {
                 Ok(downloads) => {
-                    let resolver = VersionResolver::new(&downloads);
-                    resolver
-                        .list_versions(&tool, &mirror.id, &mirror.base_url)
-                        .await
+                    list_versions_cached(
+                        &downloads,
+                        &app.version_list_cache,
+                        &tool,
+                        &mirror.id,
+                        &mirror.base_url,
+                    )
+                    .await
                 }
                 Err(_) => Vec::new(),
             };

@@ -123,6 +123,7 @@ CI（`.github/workflows/ci.yml`）在 Windows runner 上对 push 到 `main` 与�
 | `%APPDATA%\DTCHelper\downloads\` | 下载缓存（未完成的 `.part` 会在下次同源下载时续传） |
 | `%APPDATA%\DTCHelper\logs\` | 日志（`app.log`，超过 2 MB 轮转，保留 3 份） |
 | `%APPDATA%\DTCHelper\icons\` | 工具图标缓存 |
+| `%APPDATA%\DTCHelper\version_cache.json`、`version_list_cache.json` | 在线最新版本与安装对话框版本列表缓存（TTL 6 小时） |
 | `%LOCALAPPDATA%\DTCHelper\toolchains\<toolId>\<version>` | 用户级受管安装的版本目录 |
 | `%LOCALAPPDATA%\DTCHelper\toolchains\<toolId>\current` | 指向当前版本的目录联接，`current.txt` 记录版本号 |
 | `%LOCALAPPDATA%\DTCHelper\temp\` | 临时文件 |

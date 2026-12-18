@@ -3,6 +3,7 @@
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -15,9 +16,9 @@ use dtc_core::registry::ToolRegistry;
 use dtc_core::settings::Settings;
 use dtc_core::tasks::{RecommendedAction, TaskError, TaskQueue, TaskSnapshot, TaskStatus};
 use dtc_core::uninstall::{UninstallRequest, UninstallService};
-use dtc_core::version::{VersionEntry, VersionResolver};
-use dtc_core::version_cache::{LatestVersions, VersionCache};
-use dtc_core::win::download::DownloadClient;
+use dtc_core::version::VersionEntry;
+use dtc_core::version_cache::{LatestVersions, VersionCache, VersionListCache};
+use dtc_core::win::download::{DownloadClient, DownloadError};
 use dtc_core::win::path_utils;
 use dtc_core::win::paths::DataPaths;
 use dtc_ui::{
@@ -205,6 +206,11 @@ pub struct App {
     inner: Arc<Mutex<Inner>>,
     queue: Arc<TaskQueue>,
     version_cache: VersionCache,
+    version_list_cache: VersionListCache,
+    /// 共享的下载客户端，避免每次版本列表/探测请求都新建连接池。
+    downloads: Arc<Mutex<Option<Arc<DownloadClient>>>>,
+    /// 安装页版本列表预取是否正在运行。
+    prefetch_running: Arc<AtomicBool>,
 }
 
 impl App {
@@ -264,7 +270,23 @@ impl App {
             inner,
             queue: Arc::new(TaskQueue::new(Some(sink))),
             version_cache: VersionCache::default_cache(),
+            version_list_cache: VersionListCache::default_cache(),
+            downloads: Arc::new(Mutex::new(None)),
+            prefetch_running: Arc::new(AtomicBool::new(false)),
         }
+    }
+
+    fn download_client(&self) -> Result<Arc<DownloadClient>, DownloadError> {
+        let mut slot = self
+            .downloads
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if let Some(client) = slot.as_ref() {
+            return Ok(client.clone());
+        }
+        let client = Arc::new(DownloadClient::new()?);
+        *slot = Some(client.clone());
+        Ok(client)
     }
 
     /// 加载配置与设置，绑定回调，然后开始检测。
@@ -314,7 +336,11 @@ impl App {
             if let Some(ui) = app.ui.upgrade() {
                 ui.set_page(1);
             }
+            app.prefetch_version_lists();
         });
+
+        let app = self.clone();
+        ui.on_install_page_opened(move || app.prefetch_version_lists());
 
         let app = self.clone();
         ui.on_install_requested(move |id| app.open_install_dialog(id.as_str()));
@@ -365,7 +391,7 @@ impl App {
         });
 
         let app = self.clone();
-        ui.on_dialog_reload_versions(move || app.reload_dialog_versions());
+        ui.on_dialog_reload_versions(move || app.refresh_dialog_versions());
 
         let app = self.clone();
         ui.on_dialog_select_mirror(move |label| app.select_dialog_mirror(label.as_str()));

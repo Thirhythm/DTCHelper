@@ -32,8 +32,8 @@ impl App {
             return;
         }
 
-        let client = match DownloadClient::new() {
-            Ok(client) => Arc::new(client),
+        let client = match self.download_client() {
+            Ok(client) => client,
             Err(_) => return,
         };
         let app = self.clone();
