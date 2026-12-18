@@ -10,9 +10,10 @@ use crate::detection::{ToolDetector, expand_file_pattern};
 use crate::extensions;
 use crate::mirror_stats::{self, MirrorStat};
 use crate::models::{
-    ChecksumConfig, ConfigFileSpec, InstallActionConfig, InstallMode, InstallScope, MirrorOption,
-    PackageSource, ToolDefinition, render_template, version_variables,
+    ChecksumConfig, ConfigFileSpec, InstallActionConfig, InstallMode, InstallScope, MANAGER_NAMES,
+    ManagerKind, MirrorOption, PackageSource, ToolDefinition, render_template, version_variables,
 };
+use crate::package_manager;
 use crate::shortcut;
 use crate::tasks::{ErrorKind, TaskContext, TaskError};
 use crate::uninstall::{UninstallRequest, cleanup_partial_install};
@@ -99,9 +100,13 @@ impl InstallService {
             TaskError::failed(format!("{} 未配置{}安装方式", tool.name, scope.label()))
         })?;
 
-        // npm 全局安装没有独立安装包，直接跳过下载阶段。
-        let package_install =
-            action.mode == InstallMode::Manager && action.manager.as_deref() == Some("npm");
+        // 包管理器自行下载安装，跳过本应用的下载阶段。
+        let manager_kind = if action.mode == InstallMode::Manager {
+            Some(manager_kind_of(action)?)
+        } else {
+            None
+        };
+        let package_install = manager_kind.is_some_and(|kind| kind.is_package_manager());
 
         let stats = mirror_stats::load();
         let candidates = mirror_candidates(
@@ -183,10 +188,12 @@ impl InstallService {
                 run_installer(&request, &mirror, &version, installer, context).await?;
             }
             InstallMode::Manager => {
+                let kind = manager_kind.ok_or_else(|| TaskError::failed("缺少安装管理器配置"))?;
                 install_with_manager(
                     &request,
                     &mirror,
                     &version,
+                    kind,
                     installer_path.as_deref(),
                     context,
                 )
@@ -498,7 +505,7 @@ async fn prepare_artifact(
     };
 
     if skip_download {
-        context.log("使用 npm 全局安装，跳过下载");
+        context.log("使用包管理器安装，跳过下载");
         return Ok(PreparedArtifact {
             mirror: mirror.clone(),
             version,
@@ -1403,15 +1410,16 @@ async fn rollback_installer(
     restore_env_snapshot(&state.env, context).await;
 }
 
-async fn rollback_npm(
+async fn rollback_package_manager(
     request: &InstallRequest<'_>,
+    kind: ManagerKind,
     state: &ManagerRollback,
     error: &TaskError,
     context: &TaskContext,
 ) {
     log_rollback_start(error, state.previous_location.as_deref(), context);
     if !state.previously_installed() {
-        context.log("尝试清理 npm 全局安装残留");
+        context.log(format!("尝试清理 {} 安装残留", kind.as_str()));
         if let Err(cleanup) = cleanup_partial_install(
             UninstallRequest {
                 tool: request.tool,
@@ -1422,7 +1430,7 @@ async fn rollback_npm(
         )
         .await
         {
-            context.warning(format!("清理 npm 安装残留失败：{cleanup}"));
+            context.warning(format!("清理 {} 安装残留失败：{cleanup}", kind.as_str()));
         }
         state.dirs.cleanup_created(context);
     }
@@ -1671,10 +1679,21 @@ fn handle_installer_exit(
     Ok(())
 }
 
+fn manager_kind_of(action: &InstallActionConfig) -> Result<ManagerKind, TaskError> {
+    action.manager_kind().ok_or_else(|| {
+        TaskError::failed(format!(
+            "不支持的安装管理器：{}（可选 {}）",
+            action.manager.as_deref().unwrap_or("未指定"),
+            MANAGER_NAMES.join("/")
+        ))
+    })
+}
+
 async fn install_with_manager(
     request: &InstallRequest<'_>,
     mirror: &MirrorOption,
     version: &str,
+    kind: ManagerKind,
     installer: Option<&Path>,
     context: &TaskContext,
 ) -> Result<(), TaskError> {
@@ -1682,7 +1701,6 @@ async fn install_with_manager(
     let action = tool
         .install_for(request.scope)
         .ok_or_else(|| TaskError::failed("缺少安装动作配置"))?;
-    let manager = action.manager.clone().unwrap_or_default();
 
     let variables = install_variables(
         tool,
@@ -1703,27 +1721,18 @@ async fn install_with_manager(
         extra_env.push((key.clone(), value));
     }
 
-    if manager == "npm" {
-        return install_with_npm(
+    if kind.is_package_manager() {
+        return install_with_package_manager(
             request,
             mirror,
             version,
+            kind,
             &action.args,
             &args,
             &extra_env,
             context,
         )
         .await;
-    }
-    if manager != "rustup" {
-        return Err(TaskError::failed(format!(
-            "不支持的安装管理器：{}",
-            if manager.is_empty() {
-                "未指定"
-            } else {
-                &manager
-            }
-        )));
     }
 
     let rustup_installer = installer.ok_or_else(|| TaskError::failed("缺少 rustup 安装程序"))?;
@@ -1890,22 +1899,25 @@ fn find_env(env: &[(String, String)], key: &str) -> Option<String> {
         .map(|(_, value)| value.clone())
 }
 
-async fn install_with_npm(
+#[allow(clippy::too_many_arguments)]
+async fn install_with_package_manager(
     request: &InstallRequest<'_>,
     mirror: &MirrorOption,
     version: &str,
+    kind: ManagerKind,
     raw_args: &[String],
     args: &[String],
     extra_env: &[(String, String)],
     context: &TaskContext,
 ) -> Result<(), TaskError> {
     let tool = request.tool;
-    let Some(npm) = find_npm() else {
+    let Some(manager) = package_manager::find_command(kind) else {
         return Err(TaskError::new(
             ErrorKind::NotFound,
-            "未找到 npm，请先安装 Node.js（含 npm）",
+            package_manager::missing_hint(kind),
         ));
     };
+    context.log(format!("使用 {}：{manager}", kind.as_str()));
     let action = tool
         .install_for(request.scope)
         .ok_or_else(|| TaskError::failed("缺少安装动作配置"))?;
@@ -1920,9 +1932,10 @@ async fn install_with_npm(
     let keys = rollback_env_keys(action, &[]);
     let rollback = ManagerRollback::capture(tool, request.scope, &keys, bin_dir.iter().cloned());
 
-    let outcome = install_with_npm_steps(
+    let outcome = run_package_manager(
         tool,
-        &npm,
+        kind,
+        &manager,
         version,
         raw_args,
         args,
@@ -1935,7 +1948,7 @@ async fn install_with_npm(
         Ok(()) => Ok(()),
         Err(failure) => {
             if failure.changed {
-                rollback_npm(request, &rollback, &failure.error, context).await;
+                rollback_package_manager(request, kind, &rollback, &failure.error, context).await;
             }
             Err(failure.error)
         }
@@ -1943,9 +1956,10 @@ async fn install_with_npm(
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn install_with_npm_steps(
+async fn run_package_manager(
     tool: &ToolDefinition,
-    npm: &str,
+    kind: ManagerKind,
+    manager: &str,
     version: &str,
     raw_args: &[String],
     args: &[String],
@@ -1953,13 +1967,17 @@ async fn install_with_npm_steps(
     bin_dir: Option<&Path>,
     context: &TaskContext,
 ) -> Result<(), StepFailure> {
-    context.progress(Some(0.85), Some(&format!("npm 全局安装 {}", tool.name)));
-    context.log(format!("执行：{npm} {}", raw_args.join(" ")));
-    let mut process_request = ProcessRequest::new(npm.to_string())
+    context.progress(
+        Some(0.85),
+        Some(&format!("{} 安装 {}", kind.as_str(), tool.name)),
+    );
+    context.log(format!("执行：{manager} {}", raw_args.join(" ")));
+    let lower = manager.to_lowercase();
+    let mut process_request = ProcessRequest::new(manager.to_string())
         .args(args.to_vec())
         .timeout(Duration::from_secs(1200));
     process_request.extra_env = extra_env.to_vec();
-    process_request.run_in_shell = true;
+    process_request.run_in_shell = lower.ends_with(".cmd") || lower.ends_with(".bat");
     let output = process::run(process_request).await;
     if !output.ok() {
         let spawned = !(output.exit_code == -1 && output.stderr.contains("启动进程失败"));
@@ -1969,7 +1987,11 @@ async fn install_with_npm_steps(
         } else {
             format!("：{detail}")
         };
-        let error = TaskError::failed(format!("npm 安装失败，退出码 {}{suffix}", output.exit_code));
+        let error = TaskError::failed(format!(
+            "{} 安装失败，退出码 {}{suffix}",
+            kind.as_str(),
+            output.exit_code
+        ));
         return Err(if spawned {
             StepFailure::changed(error)
         } else {
@@ -1988,44 +2010,6 @@ async fn install_with_npm_steps(
     }
     context.success(format!("{} {version} 安装完成", tool.name));
     Ok(())
-}
-
-fn find_npm() -> Option<String> {
-    let path_value = std::env::var("Path")
-        .or_else(|_| std::env::var("PATH"))
-        .unwrap_or_default();
-    let mut candidates: Vec<String> = path_utils::split_path(&path_value)
-        .into_iter()
-        .map(|entry| format!("{}\\npm.cmd", entry.replace('"', "")))
-        .collect();
-    candidates.push(
-        DataPaths::tool_current_dir("node")
-            .join("npm.cmd")
-            .display()
-            .to_string(),
-    );
-    let program_files =
-        std::env::var("ProgramFiles").unwrap_or_else(|_| r"C:\Program Files".to_string());
-    candidates.push(
-        Path::new(&program_files)
-            .join("DTCHelper")
-            .join("toolchains")
-            .join("node")
-            .join("current")
-            .join("npm.cmd")
-            .display()
-            .to_string(),
-    );
-    candidates.push(r"%ProgramFiles%\nodejs\npm.cmd".to_string());
-    candidates.push(r"%LOCALAPPDATA%\Programs\nodejs\npm.cmd".to_string());
-
-    for candidate in candidates {
-        let expanded = path_utils::expand_environment(&candidate);
-        if Path::new(&expanded).is_file() {
-            return Some(expanded);
-        }
-    }
-    None
 }
 
 async fn verify(

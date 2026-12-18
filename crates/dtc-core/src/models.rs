@@ -338,12 +338,74 @@ impl InstallMode {
     }
 }
 
+/// 受支持的包管理器名称，用于校验与错误提示。
+pub const MANAGER_NAMES: [&str; 7] = ["rustup", "npm", "pnpm", "uv", "pipx", "winget", "scoop"];
+
+/// 包管理器类型（`install.<scope>.manager`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ManagerKind {
+    Rustup,
+    Npm,
+    Pnpm,
+    Uv,
+    Pipx,
+    Winget,
+    Scoop,
+}
+
+impl ManagerKind {
+    pub const ALL: [Self; 7] = [
+        Self::Rustup,
+        Self::Npm,
+        Self::Pnpm,
+        Self::Uv,
+        Self::Pipx,
+        Self::Winget,
+        Self::Scoop,
+    ];
+
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name.trim().to_lowercase().as_str() {
+            "rustup" => Some(Self::Rustup),
+            "npm" => Some(Self::Npm),
+            "pnpm" => Some(Self::Pnpm),
+            "uv" => Some(Self::Uv),
+            "pipx" => Some(Self::Pipx),
+            "winget" => Some(Self::Winget),
+            "scoop" => Some(Self::Scoop),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Rustup => "rustup",
+            Self::Npm => "npm",
+            Self::Pnpm => "pnpm",
+            Self::Uv => "uv",
+            Self::Pipx => "pipx",
+            Self::Winget => "winget",
+            Self::Scoop => "scoop",
+        }
+    }
+
+    /// 是否需要先下载安装包（仅 rustup 依赖 rustup-init）。
+    pub fn uses_installer(&self) -> bool {
+        matches!(self, Self::Rustup)
+    }
+
+    /// 是否由包管理器自身完成安装与卸载（无需下载安装包）。
+    pub fn is_package_manager(&self) -> bool {
+        !self.uses_installer()
+    }
+}
+
 /// 安装器类工具的卸载配置。
 #[derive(Debug, Clone, Default)]
 pub struct UninstallSpec {
     /// 注册表 DisplayName 前缀匹配。
     pub display_name: Option<String>,
-    /// 注册表未提供安静卸载命令时追加的参数。
+    /// installer 模式下追加的静默卸载参数；manager 模式下作为包管理器卸载命令的参数。
     pub args: Vec<String>,
     /// 自定义卸载脚本（PowerShell）。
     pub script: Option<String>,
@@ -362,7 +424,7 @@ pub struct ConfigFileSpec {
 #[derive(Debug, Clone)]
 pub struct InstallActionConfig {
     pub mode: InstallMode,
-    /// manager 模式下的管理器类型（当前支持 rustup）。
+    /// manager 模式下的管理器类型（见 [`ManagerKind`]）。
     pub manager: Option<String>,
     /// installer 模式下的可执行文件；`installer` 表示使用下载的安装包。
     pub executable: Option<String>,
@@ -373,6 +435,13 @@ pub struct InstallActionConfig {
     pub path: Option<String>,
     /// Root directory for a system-scope install in manager mode.
     pub base_dir: Option<String>,
+}
+
+impl InstallActionConfig {
+    /// 解析 `manager` 字段；未配置或不受支持时返回 `None`。
+    pub fn manager_kind(&self) -> Option<ManagerKind> {
+        self.manager.as_deref().and_then(ManagerKind::from_name)
+    }
 }
 
 /// 安装完成后可选安装的编辑器扩展。
@@ -729,4 +798,28 @@ pub fn version_variables(tool: &ToolDefinition, raw_version: &str) -> Vec<(Strin
         variables.push((name.clone(), value));
     }
     variables
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_supported_manager_names() {
+        for name in MANAGER_NAMES {
+            let kind = ManagerKind::from_name(name).expect("应支持该包管理器");
+            assert_eq!(kind.as_str(), name);
+        }
+        assert_eq!(ManagerKind::from_name(" NPM "), Some(ManagerKind::Npm));
+        assert_eq!(ManagerKind::from_name("yarn"), None);
+        assert_eq!(ManagerKind::from_name(""), None);
+    }
+
+    #[test]
+    fn only_rustup_requires_downloaded_installer() {
+        for kind in ManagerKind::ALL {
+            assert_eq!(kind.uses_installer(), kind == ManagerKind::Rustup);
+            assert_eq!(kind.is_package_manager(), kind != ManagerKind::Rustup);
+        }
+    }
 }

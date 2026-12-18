@@ -12,6 +12,7 @@ pub mod install;
 pub mod logging;
 pub mod mirror_stats;
 pub mod models;
+pub mod package_manager;
 pub mod registry;
 pub mod settings;
 pub mod shortcut;

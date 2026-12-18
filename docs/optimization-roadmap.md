@@ -42,7 +42,7 @@
 2. **环境快照导出/导入**：把已装工具、版本、镜像/软件源配置导出为 YAML，新机器一键复现（团队 profile）。
 3. **应用自更新**：目前无更新检查；可读取版本清单 → 下载 → 校验 → 替换 exe。
 4. **远程工具库/配置热更新**：56 个 YAML 随 exe 打包，加工具需发版；可做带签名/版本号的远程 registry，支持社区贡献。
-5. **更多包管理器**：`manager` 模式只支持 rustup/npm，可扩展 winget/scoop/pnpm/uv/pipx，并识别接管已安装工具。
+5. **更多包管理器**：已支持 npm、pnpm、uv、pipx、winget、scoop 与 rustup；检测结果会标注「包管理器（npm）」等来源，可识别并直接接管已有外部安装。后续可把包管理器切换做成安装对话框中的可选安装方式。
 6. **流程能力**：`flow` 可加条件（if/exists）、dry-run 预览、HTTP 步骤、重试；安全上 `run` 步骤 + UAC 提权应在导入时展示命令清单并二次确认。
 7. **平台化细节**：便携模式（exe 同级 data 目录）、PAC / `HTTP_PROXY` 代理（当前仅读 WinINET 静态代理）、国际化（Slint 硬编码中文）、无障碍（Cargo 特性已裁掉 `accessibility`）、托盘常驻。
 
@@ -197,3 +197,14 @@
 - **按范围加载**：`crates/dtc-app/src/state/icons.rs` 新增 `IconScope::Installed` 与 `IconScope::All`；检测完成后仅补齐已安装工具（安装记录或检测到外部安装），首页图标随首轮检测陆续出现；进入安装页（侧边栏「工具链安装」与首页「去安装」）时再补齐其余工具，沿用每批 4 个的并发限制。
 - **请求去重**：`Inner` 新增 `icons_requested`，记录已排队或尝试过的工具 id，重复进入安装页、或图标下载失败后不会反复发起请求；重载注册表时清空并重新按需加载。
 - **测试**：新增已安装范围筛选、跳过已缓存与已请求图标共 2 项单元测试；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace --tests` 全部通过。
+
+## 二十、更多包管理器（2026-12-18）
+
+- **管理器类型**：`crates/dtc-core/src/models.rs` 新增 `ManagerKind`（rustup / npm / pnpm / uv / pipx / winget / scoop）与 `MANAGER_NAMES`，提供名称解析、`uses_installer()` 与 `is_package_manager()`；`InstallActionConfig::manager_kind()` 统一解析 YAML 的 `install.*.manager`。
+- **命令定位与来源识别**：新增 `crates/dtc-core/src/package_manager.rs`，集中维护各管理器的命令候选名、常见安装位置（如 pnpm 的 `%LOCALAPPDATA%\pnpm`、scoop 的 `%USERPROFILE%\scoop\shims`、winget 的 WindowsApps、uv/pipx 的 `~/.local/bin`）与未安装提示；`manager_for_path` 按目录识别安装来源，`~/.local/bin` 因 uv 与 pipx 共用不做猜测。
+- **安装编排**：`install.rs` 的下载跳过条件改为所有非 rustup 包管理器；npm 专用逻辑泛化为 `install_with_package_manager` / `run_package_manager`，统一查找管理器命令、执行参数、写入 PATH、安装后验证，并在失败时调用 `rollback_package_manager` 清理残留、恢复环境；`rustup` 仍走原有安装包路径与回滚。
+- **卸载**：`uninstall.rs` 在 manager 模式下按类型分流：rustup 沿用专用卸载；其它管理器优先执行 `uninstall.script`，未配置脚本时执行 `uninstall.args`（渲染后传给包管理器）；残留清理复用同一逻辑，失败只记录不阻断回滚；共用全局目录（npm/pnpm 等）卸载后保留 PATH 条目。
+- **配置校验**：`registry/parser.rs` 在 `mode: manager` 时校验 `manager` 是否受支持，未知名称直接报错并列出可选项。
+- **检测标注**：`detection.rs` 的来源名称优先匹配工具自身配置的包管理器目录（如 npm 工具的 `%APPDATA%\npm`），再按常见全局目录兜底，显示为「包管理器（npm）」等；外部已安装的工具因此可被识别并直接纳入「已安装 / 可升级」判断。
+- **测试**：新增管理器名称解析、安装包需求判定、命令候选与来源识别、YAML 支持与拒绝未知管理器、内置工具管理器校验、检测来源标注共 8 项测试；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings` 与 `cargo test --workspace` 全部通过。
+

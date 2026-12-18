@@ -6,8 +6,11 @@ use std::time::Duration;
 use serde_json::Value;
 
 use crate::detection::ToolDetector;
-use crate::models::{InstallMode, InstallScope, ToolDefinition, render_template};
-use crate::tasks::{TaskContext, TaskError};
+use crate::models::{
+    InstallMode, InstallScope, MANAGER_NAMES, ManagerKind, ToolDefinition, render_template,
+};
+use crate::package_manager;
+use crate::tasks::{ErrorKind, TaskContext, TaskError};
 use crate::win::env;
 use crate::win::junction;
 use crate::win::path_utils;
@@ -59,16 +62,19 @@ impl UninstallService {
                 }
             }
             InstallMode::Manager => {
-                if action.manager.as_deref() == Some("npm") {
-                    if !has_script(tool) {
-                        return Err(TaskError::failed(format!(
-                            "{} 未配置 npm 卸载脚本",
-                            tool.name
-                        )));
-                    }
+                let Some(kind) = action.manager_kind() else {
+                    return Err(TaskError::failed(format!(
+                        "不支持的安装管理器：{}（可选 {}）",
+                        action.manager.as_deref().unwrap_or("未指定"),
+                        MANAGER_NAMES.join("/")
+                    )));
+                };
+                if kind == ManagerKind::Rustup {
+                    remove_managed_install(&request, context).await?;
+                } else if has_script(tool) {
                     run_custom_uninstall(tool, context).await?;
                 } else {
-                    remove_managed_install(&request, context).await?;
+                    run_manager_uninstall(&request, kind, context).await?;
                 }
             }
         }
@@ -133,15 +139,23 @@ pub async fn cleanup_partial_install(
             }
         }
         InstallMode::Manager => {
-            if action.manager.as_deref() == Some("npm") {
-                if has_script(tool) {
-                    run_custom_uninstall(tool, context).await
-                } else {
-                    context.log("未配置 npm 卸载脚本，跳过残留清理");
-                    Ok(())
-                }
+            let Some(kind) = action.manager_kind() else {
+                context.log("未知的安装管理器，跳过残留清理");
+                return Ok(());
+            };
+            if kind == ManagerKind::Rustup {
+                return Ok(());
+            }
+            if has_script(tool) {
+                run_custom_uninstall(tool, context).await
             } else {
-                Ok(())
+                match run_manager_uninstall(&request, kind, context).await {
+                    Ok(()) => Ok(()),
+                    Err(error) => {
+                        context.log(format!("跳过残留清理：{error}"));
+                        Ok(())
+                    }
+                }
             }
         }
     }
@@ -234,6 +248,73 @@ async fn run_custom_uninstall(
         )));
     }
     context.success(format!("已清理 {} 安装文件", tool.name));
+    Ok(())
+}
+
+/// 通过包管理器自身卸载工具（`uninstall.args` 为渲染后的管理器参数）。
+async fn run_manager_uninstall(
+    request: &UninstallRequest<'_>,
+    kind: ManagerKind,
+    context: &TaskContext,
+) -> Result<(), TaskError> {
+    let tool = request.tool;
+    let raw_args = tool
+        .uninstall
+        .as_ref()
+        .map(|spec| spec.args.clone())
+        .unwrap_or_default();
+    if raw_args.is_empty() {
+        return Err(TaskError::failed(format!(
+            "{} 未配置 {} 卸载方式，请填写 uninstall.script 或 uninstall.args",
+            tool.name,
+            kind.as_str()
+        )));
+    }
+    let Some(manager) = package_manager::find_command(kind) else {
+        return Err(TaskError::new(
+            ErrorKind::NotFound,
+            package_manager::missing_hint(kind),
+        ));
+    };
+
+    let mut variables = tool.builtin_variables();
+    variables.push((
+        "mirror".to_string(),
+        path_utils::trim_url(&tool.default_mirror().base_url),
+    ));
+    if let Some(version) = request.version.as_deref().filter(|item| !item.is_empty()) {
+        variables.push(("version".to_string(), version.to_string()));
+    }
+    let args = raw_args
+        .iter()
+        .map(|argument| render_template(argument, &variables).map_err(TaskError::failed))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    context.progress(
+        Some(0.3),
+        Some(&format!("{} 卸载 {}", kind.as_str(), tool.name)),
+    );
+    context.log(format!("执行：{manager} {}", args.join(" ")));
+    let lower = manager.to_lowercase();
+    let mut process_request = ProcessRequest::new(manager)
+        .args(args)
+        .timeout(Duration::from_secs(900));
+    process_request.run_in_shell = lower.ends_with(".cmd") || lower.ends_with(".bat");
+    let output = process::run(process_request).await;
+    if !output.ok() {
+        let detail = output.combined();
+        let suffix = if detail.is_empty() {
+            String::new()
+        } else {
+            format!("：{detail}")
+        };
+        return Err(TaskError::failed(format!(
+            "{} 卸载失败，退出码 {}{suffix}",
+            kind.as_str(),
+            output.exit_code
+        )));
+    }
+    context.success(format!("{} 已卸载 {}", kind.as_str(), tool.name));
     Ok(())
 }
 
@@ -455,7 +536,7 @@ async fn remove_managed_install(
     let action = tool
         .install_for(request.scope)
         .ok_or_else(|| TaskError::failed("缺少安装动作配置"))?;
-    if action.manager.as_deref() != Some("rustup") {
+    if action.manager_kind() != Some(ManagerKind::Rustup) {
         return Err(TaskError::failed(format!(
             "不支持的安装管理器：{}",
             action.manager.as_deref().unwrap_or("未指定")
@@ -550,8 +631,11 @@ async fn clean_user_environment(
                 );
             }
             InstallMode::Manager => {
-                // npm 全局目录为多个 CLI 共用，卸载时保留 PATH 条目。
-                if action.manager.as_deref() != Some("npm") {
+                // 包管理器的全局目录由多个工具共用，卸载时保留 PATH 条目；仅 rustup 使用独立目录。
+                let shared = action
+                    .manager_kind()
+                    .is_some_and(|kind| kind.is_package_manager());
+                if !shared {
                     if let Some(path) = action.path.as_deref().filter(|item| !item.is_empty()) {
                         prefixes.push(path_utils::expand_environment(path));
                     }

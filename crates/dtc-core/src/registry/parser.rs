@@ -512,8 +512,15 @@ fn parse_install(
         };
 
         let manager = action.text("manager");
-        if mode == InstallMode::Manager && !non_empty(&manager) {
-            errors.push(format!("{context} 缺少 manager"));
+        if mode == InstallMode::Manager {
+            match manager.as_deref() {
+                Some(name) if ManagerKind::from_name(name).is_some() => {}
+                Some(name) if !name.trim().is_empty() => errors.push(format!(
+                    "{context}.manager 不受支持：{name}（可选 {}）",
+                    MANAGER_NAMES.join("/")
+                )),
+                _ => errors.push(format!("{context} 缺少 manager")),
+            }
         }
 
         let executable = action.text("executable");

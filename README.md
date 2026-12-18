@@ -42,7 +42,7 @@ Windows 桌面端的开发者工具链助手：检测本机环境，安装与升
 | --- | --- |
 | `portable` | 解压官方压缩包到受管目录，通过 `current` 目录联接与 PATH 暴露命令（用户级不带管理员，系统级解压到 Program Files 并写入机器 PATH） |
 | `installer` | 运行官方安装包静默安装（MSI 使用 `msiexec /qn`，可选 UAC 提权） |
-| `manager` | 交由工具自身管理器处理（当前支持 rustup、npm） |
+| `manager` | 交由工具自身的包管理器处理（支持 npm、pnpm、uv、pipx、winget、scoop、rustup）；包管理器未安装时给出安装提示，失败时按管理器自身的卸载能力回滚 |
 
 ## 界面
 
@@ -269,7 +269,7 @@ defaultMirror: npmmirror
 - **缓存复用**：`%APPDATA%\DTCHelper\downloads\` 中已存在同名校验通过的文件时直接复用；未配置 SHA-256 的工具不做缓存复用。
 - **失败回滚**：便携安装解压到临时目录并备份旧版本目录，安装成功后才会清理旧版本；任一步失败会恢复旧版本目录、`current` 联接、`current.txt`、PATH 与环境变量。
 - **软件源**（`packageSources`）：每个软件源声明 `name`、是否默认（`default`）与 `env` 环境变量映射，安装时在「镜像配置」步骤选择其一或「不配置」。
-- **卸载**：`uninstall` 支持 `displayName`（注册表匹配）、`args`、`script`（自定义 PowerShell）与 `envKeys`。
+- **卸载**：`uninstall` 支持 `displayName`（注册表匹配）、`args`、`script`（自定义 PowerShell）与 `envKeys`；`manager` 模式下可用 `script` 或 `args`（作为包管理器卸载参数，支持 `{{version}}` / `{{mirror}}` 模板）清理安装。
 - 支持标量代替单元素列表（如 `versionArgs: "--version"`、`urls:` 单条地址）。
 
 ## 自定义流程 YAML

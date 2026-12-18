@@ -4,7 +4,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use dtc_core::models::InstallScope;
+use dtc_core::models::{InstallMode, InstallScope, ManagerKind};
 use dtc_core::registry::{ToolRegistry, parse};
 
 fn assets_dir() -> PathBuf {
@@ -332,4 +332,65 @@ fn reports_unsupported_version_source_type() {
 fn rejects_non_mapping_document() {
     let errors = parse_errors("- a\n- b\n");
     assert_eq!(errors, vec!["顶层必须是键值映射".to_string()]);
+}
+
+#[test]
+fn manager_mode_accepts_supported_package_managers() {
+    for name in ["npm", "pnpm", "uv", "pipx", "winget", "scoop", "rustup"] {
+        let content = format!(
+            "schema: 1\n\
+             id: demo\n\
+             name: 演示\n\
+             detect:\n  executable: demo.exe\n\
+             version:\n  sources:\n    type: constant\n    value: '1.0.0'\n\
+             install:\n  user:\n    mode: manager\n    manager: {name}\n\
+             mirrors:\n  - id: official\n    name: 官方源\n    baseUrl: https://example.com/demo\n"
+        );
+        let tool = parse(&content, "test.yaml")
+            .unwrap_or_else(|error| panic!("{name} 应解析成功：{error}"));
+        assert_eq!(
+            tool.install_for(InstallScope::User)
+                .and_then(|action| action.manager_kind()),
+            ManagerKind::from_name(name),
+            "{name} 应被识别为受支持的包管理器"
+        );
+    }
+}
+
+#[test]
+fn rejects_unsupported_manager_name() {
+    let errors = parse_errors(
+        "schema: 1\n\
+         id: demo\n\
+         name: 演示\n\
+         detect:\n  executable: demo.exe\n\
+         version:\n  sources:\n    type: constant\n    value: '1.0.0'\n\
+         install:\n  system:\n    mode: manager\n    manager: yarn\n\
+         mirrors:\n  - id: official\n    name: 官方源\n    baseUrl: https://example.com/demo\n",
+    );
+    assert!(
+        errors.iter().any(|error| error
+            == "install.system.manager 不受支持：yarn（可选 rustup/npm/pnpm/uv/pipx/winget/scoop）"),
+        "实际：{errors:#?}"
+    );
+}
+
+#[test]
+fn builtin_tools_use_supported_managers() {
+    let registry = ToolRegistry::load(&assets_dir(), None);
+    for tool in registry.tools() {
+        for scope in tool.install_scopes() {
+            let action = tool.install_for(scope).expect("缺少安装动作");
+            if action.mode != InstallMode::Manager {
+                continue;
+            }
+            assert!(
+                action.manager_kind().is_some(),
+                "{} 的 {} 安装使用了不受支持的包管理器：{:?}",
+                tool.id,
+                scope.as_str(),
+                action.manager
+            );
+        }
+    }
 }

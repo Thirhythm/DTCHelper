@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use tokio::task::JoinSet;
 
-use crate::models::{InstallScope, ToolDefinition};
+use crate::models::{InstallMode, InstallScope, ManagerKind, ToolDefinition};
+use crate::package_manager;
 use crate::version_cache::LatestVersions;
 use crate::win::path_utils;
 use crate::win::paths::DataPaths;
@@ -258,7 +259,7 @@ fn info_from_location(
         },
         version,
         executable_path: Some(path.clone()),
-        source: Some(source_label(path)),
+        source: Some(source_label(tool, path)),
     }
 }
 
@@ -306,7 +307,7 @@ async fn probe(
                 },
                 version: Some(version),
                 executable_path: Some(candidate.clone()),
-                source: Some(source_label(candidate)),
+                source: Some(source_label(tool, candidate)),
             }),
             None,
         );
@@ -457,10 +458,16 @@ pub fn apply_latest_versions(infos: &mut [ToolchainInfo], latest: &LatestVersion
     }
 }
 
-fn source_label(executable_path: &str) -> String {
-    let lower = executable_path.to_lowercase();
+fn source_label(tool: &ToolDefinition, executable_path: &str) -> String {
+    let lower = executable_path.to_lowercase().replace('/', "\\");
     if lower.starts_with(&DataPaths::toolchains_dir().to_string_lossy().to_lowercase()) {
         return format!("受管安装（{}）", InstallScope::User.label());
+    }
+    // 先按工具自身配置的包管理器目录识别，再按常见全局目录兜底。
+    if let Some(kind) =
+        configured_manager(tool, &lower).or_else(|| package_manager::manager_for_path(&lower))
+    {
+        return format!("包管理器（{}）", kind.as_str());
     }
     if lower.contains(r"\program files") || lower.contains(r"\programdata") {
         return "系统安装".to_string();
@@ -469,6 +476,35 @@ fn source_label(executable_path: &str) -> String {
         return "用户安装".to_string();
     }
     "PATH 安装".to_string()
+}
+
+/// 可执行文件是否位于工具配置的包管理器目录（如 npm 的 `%APPDATA%\npm`）。
+fn configured_manager(tool: &ToolDefinition, lower_path: &str) -> Option<ManagerKind> {
+    tool.install.iter().find_map(|(_, action)| {
+        if action.mode != InstallMode::Manager {
+            return None;
+        }
+        let kind = action.manager_kind()?;
+        let template = action
+            .path
+            .as_deref()
+            .filter(|item| !item.trim().is_empty())?;
+        if template.contains("{{") {
+            return None;
+        }
+        let expanded = path_utils::expand_environment(template)
+            .to_lowercase()
+            .replace('/', "\\");
+        let base = expanded.trim_end_matches('\\');
+        if base.is_empty() {
+            return None;
+        }
+        if lower_path == base || lower_path.starts_with(&format!("{base}\\")) {
+            Some(kind)
+        } else {
+            None
+        }
+    })
 }
 
 /// 展开包含 `*` 的路径模式，返回实际存在的文件。
@@ -598,5 +634,30 @@ mod tests {
         apply_latest_versions(&mut infos, &latest);
         assert_eq!(infos[0].state, ToolchainState::Installed);
         assert!(infos[0].message.is_none());
+    }
+
+    #[test]
+    fn labels_installs_from_configured_and_known_package_managers() {
+        let mut tool = node_tool();
+        let mut action = tool
+            .install_for(InstallScope::User)
+            .expect("node 应有用户级安装方式")
+            .clone();
+        action.mode = InstallMode::Manager;
+        action.manager = Some("npm".to_string());
+        action.path = Some(r"%APPDATA%\npm".to_string());
+        tool.install = vec![(InstallScope::User, action)];
+
+        let appdata = std::env::var("APPDATA").expect("应能读取 APPDATA");
+        assert_eq!(
+            source_label(&tool, &format!(r"{appdata}\npm\tauri.cmd")),
+            "包管理器（npm）"
+        );
+        // 工具配置之外的目录按常见包管理器路径兜底。
+        assert_eq!(
+            source_label(&tool, r"C:\Users\me\scoop\shims\git.exe"),
+            "包管理器（scoop）"
+        );
+        assert_eq!(source_label(&tool, r"C:\Tools\custom\app.exe"), "PATH 安装");
     }
 }

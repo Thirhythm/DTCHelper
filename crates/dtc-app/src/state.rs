@@ -11,7 +11,9 @@ use dtc_core::detection::{DetectCallback, ToolDetector, ToolchainInfo, Toolchain
 use dtc_core::flow::{self, FlowConfig, FlowEngine};
 use dtc_core::health::{HealthIssue, HealthLevel};
 use dtc_core::install::{InstallRequest, InstallService};
-use dtc_core::models::{Category, InstallMode, InstallScope, PackageSource, ToolDefinition};
+use dtc_core::models::{
+    Category, InstallMode, InstallScope, ManagerKind, PackageSource, ToolDefinition,
+};
 use dtc_core::registry::ToolRegistry;
 use dtc_core::settings::Settings;
 use dtc_core::tasks::{RecommendedAction, TaskError, TaskQueue, TaskSnapshot, TaskStatus};

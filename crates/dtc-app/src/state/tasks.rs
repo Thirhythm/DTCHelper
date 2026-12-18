@@ -258,8 +258,8 @@ fn supports_elevated_retry(step: &InstallStep) -> bool {
                         .any(|(scope, _)| *scope == InstallScope::System)
                 })
         }
-        // 仅 rustup 系统级安装会通过提权脚本执行；npm 全局安装沿用用户环境，提权无效。
-        InstallMode::Manager => action.manager.as_deref() == Some("rustup"),
+        // 仅 rustup 系统级安装会通过提权脚本执行；其余包管理器沿用用户环境，提权无效。
+        InstallMode::Manager => action.manager_kind() == Some(ManagerKind::Rustup),
         InstallMode::Portable => false,
     }
 }
