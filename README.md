@@ -269,9 +269,9 @@ defaultMirror: npmmirror
 - **模板变量**：`{{version}}`、`{{mirror}}`、`{{fileName}}`、`{{installer}}`、`{{toolchain}}`；顶层 `variables` 可自定义变量，另内置 `{{os}}` / `{{arch}}`。
 - **通配符**：`detect.executable`、`knownPaths`、`shortcut.target` 支持 `*`（如 Godot 的 `Godot_v*_win64.exe`）。
 - **扩展**（`extensions`）：声明 id、展示名、是否默认勾选、适用的语言工具链 `languages` 以及生效后写入的 `locale` / `localeFile`。
-- **附加组件**（`addons`）：声明名称、下载地址、目标目录，可在安装时勾选一并安装（如 Godot 导出模板）。
+- **附加组件**（`addons`）：声明名称、下载地址、目标目录，可在安装时勾选一并安装（如 Godot 导出模板）；支持 `sha256` 或 `checksums` 校验，校验失败会删除下载文件并跳过该组件。
 - **镜像**：`mirrors` 可写成列表或 `id: {...}` 映射；仅配置单一官方源时不显示下载源选择。下载、校验失败或镜像不可用时自动尝试下一个镜像，剩余镜像按历史失败率排序，同分时按设置页配置的回退顺序或 YAML 顺序。
-- **校验**（`artifacts.*`）：`sha256` 直接给出期望哈希（支持模板变量）；`checksums.url` 指向 `SHASUMS256.txt` 一类校验文件，`checksums.file` 可指定文件名字模板（默认使用安装包文件名）。除 Node.js 外，Gradle、Terraform、Rust、CMake、PowerShell 等已补充校验文件配置；版本 API 返回的摘要（GitHub Release `assets[].digest`、Go JSON `files[].sha256`，以及带 `sha256` + 文件路径的 JSON 元数据）会自动按安装包文件名匹配使用。校验失败会删除下载文件并切换镜像；未配置时跳过校验。
+- **校验**（`artifacts.*`）：`sha256` 直接给出期望哈希（支持模板变量，不含模板时必须是 64 位十六进制）；`checksums.url` 指向 `SHASUMS256.txt` 一类校验文件，`checksums.file` 可指定文件名字模板（默认使用安装包文件名）。除 Node.js 外，Gradle、Terraform、Rust、CMake、PowerShell、Dart、IntelliJ IDEA、PyCharm、Kotlin 等已补充校验文件配置；版本 API 返回的摘要（GitHub Release `assets[].digest`、Go JSON `files[].sha256`、Flutter Release JSON 的 `archive` + `sha256`、PHP 元数据，以及带 `sha256` + 文件路径的 JSON）会自动按安装包文件名匹配使用。校验文件解析兼容 UTF-8 BOM、注释、CRLF、文件名含空格、GNU `*` 前缀与 BSD 格式；校验失败会删除下载文件并切换镜像；未配置时跳过校验。
 - **断点续传**：下载中断或取消后保留 `.part` 与 `.part.url`，下次从同一地址续传；服务器不支持 `Range` 时自动从头下载。
 - **缓存复用与下载重试**：`%APPDATA%\DTCHelper\downloads\` 中已存在同名校验通过的文件时直接复用；未配置 SHA-256（含版本 API 摘要）的工具不做缓存复用。设置页可调整下载重试次数与基础退避，安装、流程下载与附加组件共用同一重试策略。
 - **失败回滚**：便携安装解压到临时目录并备份旧版本目录，安装成功后才会清理旧版本；任一步失败会恢复旧版本目录、`current` 联接、`current.txt`、PATH 与环境变量。`installer` / `manager` 模式会恢复 PATH、环境变量并清理本次残留；`installer` 可在 YAML 中声明 `backup: true` 或 `backupDir` 开启安装目录级备份恢复。包管理器卸载未配置 `args` / `script` 时按 `npm`、`pnpm`、`uv`、`pipx`、`winget`、`scoop` 的安装参数推断回退清理命令。
@@ -370,6 +370,6 @@ steps:
 - 发布版可执行文件未签名，首次运行可能触发 SmartScreen 提示。
 - 版本探测需要执行工具自身的 `--version` 等命令，个别工具（如部分 Electron / JVM 编辑器）首次探测可能稍慢；可在配置中关闭 `detect` 版本探测。
 - 下载缓存默认保留，可在设置页查看占用并手动清理，或开启「任务结束后自动清除缓存」。
-- 校验覆盖 Node.js、Gradle、Terraform、Rust、CMake、PowerShell 的校验文件配置，以及 GitHub Release / Go JSON / PHP 等版本 API 自带摘要；仍有部分工具上游未提供 SHA-256，未配置校验时只做 HTTP 层校验，不会阻止安装，也不会复用下载缓存。
+- 校验覆盖 Node.js、Gradle、Terraform、Rust、CMake、PowerShell、Dart、IntelliJ IDEA、PyCharm、Kotlin 的校验文件配置，以及 GitHub Release / Go JSON / PHP / Flutter 等版本 API 自带摘要；附加组件同样支持 `sha256` / `checksums` 校验。仍有部分工具上游未提供 SHA-256，未配置校验时只做 HTTP 层校验，不会阻止安装，也不会复用下载缓存。
 - 失败回滚覆盖便携式安装的版本目录、入口联接、PATH 与环境变量；`installer` / `manager` 模式默认恢复环境并清理残留（可用 `backup` / `backupDir` 增加安装目录级备份）。扩展、附加组件或快捷方式在主体安装成功后失败时，主工具会保留。
 - 遇到异常或崩溃时，可在「设置 → 本地目录 → 日志目录」找到 `app.log`，或使用「设置 → 日志与反馈 → 查看日志」在应用内查看最近日志，并「一键打包反馈」导出包含日志与诊断信息的 zip。

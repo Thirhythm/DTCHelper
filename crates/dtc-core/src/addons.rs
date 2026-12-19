@@ -6,9 +6,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::install::format_bytes;
 use crate::models::{ToolAddon, ToolDefinition, render_template, version_variables};
-use crate::tasks::{TaskContext, TaskError};
+use crate::tasks::{ErrorKind, TaskContext, TaskError};
 use crate::win::archive;
 use crate::win::download::DownloadClient;
+use crate::win::hash;
 use crate::win::path_utils;
 use crate::win::paths::DataPaths;
 use crate::win::process::{self, ProcessRequest};
@@ -75,12 +76,14 @@ pub async fn install(
                 continue;
             }
         };
-        let archive_path = DataPaths::downloads_dir().join(
-            file_name
-                .clone()
-                .filter(|value| !value.is_empty())
-                .unwrap_or_else(|| url_file_name(&url)),
-        );
+        let archive_name = file_name
+            .clone()
+            .filter(|value| !value.is_empty())
+            .unwrap_or_else(|| url_file_name(&url));
+        if file_name.is_none() {
+            addon_variables.push(("fileName".to_string(), archive_name.clone()));
+        }
+        let archive_path = DataPaths::downloads_dir().join(&archive_name);
 
         let outcome = install_archive(
             downloads,
@@ -152,6 +155,12 @@ async fn install_archive(
         .map_err(TaskError::from)?;
     context.success(format!("下载完成：{}", archive_path.display()));
     context.check_canceled()?;
+
+    if let Some(expected) =
+        expected_addon_sha256(downloads, addon, addon_variables, archive_path, context).await?
+    {
+        verify_addon_file(archive_path, &expected, &addon.name, context).await?;
+    }
 
     let staging = DataPaths::temp_dir().join(format!("{}_{}_{}", tool.id, addon.id, millis()));
     let result = async {
@@ -243,6 +252,94 @@ async fn run_script(
         )));
     }
     context.success(format!("已安装 {}", addon.name));
+    Ok(())
+}
+
+/// 解析附加组件期望的 SHA-256：优先使用直接配置的哈希，其次读取校验文件。
+async fn expected_addon_sha256(
+    downloads: &DownloadClient,
+    addon: &ToolAddon,
+    variables: &[(String, String)],
+    archive_path: &Path,
+    context: &TaskContext,
+) -> Result<Option<String>, TaskError> {
+    if let Some(template) = addon
+        .sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let rendered = render_template(template, variables).map_err(TaskError::failed)?;
+        let trimmed = rendered.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let value = lower.strip_prefix("sha256:").unwrap_or(&lower).trim();
+        if !hash::is_sha256(value) {
+            return Err(TaskError::failed(format!(
+                "{} 的 SHA-256 配置无效（需要 64 位十六进制）：{trimmed}",
+                addon.name
+            )));
+        }
+        return Ok(Some(value.to_string()));
+    }
+
+    let Some(config) = addon.checksums.as_ref() else {
+        context.log(format!(
+            "{} 未配置 SHA-256 校验，跳过完整性校验",
+            addon.name
+        ));
+        return Ok(None);
+    };
+    let url = render_template(&config.url, variables).map_err(TaskError::failed)?;
+    context.log(format!("获取 {} 校验文件：{url}", addon.name));
+    let text = downloads
+        .get_string(&url, Duration::from_secs(30))
+        .await
+        .map_err(|error| {
+            let mut task_error = TaskError::from(error);
+            task_error.message = format!("校验文件获取失败：{}", task_error.message);
+            task_error
+        })?;
+    let name = match config
+        .file
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        Some(template) => render_template(template, variables).map_err(TaskError::failed)?,
+        None => archive_path
+            .file_name()
+            .and_then(|item| item.to_str())
+            .unwrap_or_default()
+            .to_string(),
+    };
+    match hash::find_sha256(&text, &name) {
+        Some(value) => Ok(Some(value)),
+        None => Err(TaskError::new(
+            ErrorKind::Integrity,
+            format!("校验文件中没有 {name} 的 SHA-256"),
+        )),
+    }
+}
+
+/// 校验附加组件下载产物；不匹配时删除文件，交由上层决定是否继续。
+async fn verify_addon_file(
+    path: &Path,
+    expected: &str,
+    name: &str,
+    context: &TaskContext,
+) -> Result<(), TaskError> {
+    context.log(format!("校验 {} SHA-256：{expected}", name));
+    let actual = hash::sha256_file(path)
+        .await
+        .map_err(|error| TaskError::failed(format!("计算 SHA-256 失败：{error}")))?;
+    if !actual.eq_ignore_ascii_case(expected) {
+        let _ = tokio::fs::remove_file(path).await;
+        return Err(TaskError::new(
+            ErrorKind::Integrity,
+            format!("{name} SHA-256 校验失败（期望 {expected}，实际 {actual}），已删除下载文件"),
+        ));
+    }
+    context.success(format!("{name} SHA-256 校验通过"));
     Ok(())
 }
 

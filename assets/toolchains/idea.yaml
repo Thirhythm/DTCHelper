@@ -43,6 +43,8 @@ artifacts:
   user:
     fileName: 'idea-{{version}}.win.zip'
     url: '{{mirror}}/idea/{{fileName}}'
+    checksums:
+      url: '{{mirror}}/idea/{{fileName}}.sha256'
 
 install:
   user:

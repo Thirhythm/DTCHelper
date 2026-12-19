@@ -1138,6 +1138,7 @@ fn value_to_text(value: Option<&Value>) -> String {
 /// 兼容常见格式：
 /// - GitHub Release：`assets[] = { name, digest: "sha256:..." }`
 /// - Go JSON：`files[] = { filename, sha256 }`
+/// - Flutter Release JSON：`{ archive, sha256 }`
 /// - 其他 JSON：对象含 `sha256` / `checksum` 与 `name` / `filename` / `path`
 fn extract_digests(value: &Value) -> Vec<VersionDigest> {
     let mut digests = Vec::new();
@@ -1148,11 +1149,13 @@ fn extract_digests(value: &Value) -> Vec<VersionDigest> {
 fn collect_digests(value: &Value, out: &mut Vec<VersionDigest>) {
     match value {
         Value::Object(map) => {
-            let file_name = ["filename", "fileName", "name", "file", "path", "url"]
-                .iter()
-                .find_map(|key| map.get(*key).and_then(Value::as_str))
-                .map(file_name_of)
-                .filter(|name| !name.is_empty());
+            let file_name = [
+                "filename", "fileName", "name", "file", "path", "url", "archive",
+            ]
+            .iter()
+            .find_map(|key| map.get(*key).and_then(Value::as_str))
+            .map(file_name_of)
+            .filter(|name| !name.is_empty());
             if let Some(file_name) = file_name {
                 let raw = ["sha256", "sha256sum", "sha256Sum", "checksum", "digest"]
                     .iter()
@@ -1653,6 +1656,11 @@ mod tests {
                 "sha256": hash
             }
         });
+        let flutter = serde_json::json!({
+            "version": "3.50.1",
+            "archive": "stable/windows/flutter_windows_3.50.1-stable.zip",
+            "sha256": hash
+        });
 
         assert_eq!(
             digest_for(&extract_digests(&github), "demo-win64.zip").as_deref(),
@@ -1668,6 +1676,14 @@ mod tests {
         );
         assert_eq!(
             digest_for(&extract_digests(&php), "php-8.5.13-Win32-vs17-x64.zip").as_deref(),
+            Some(hash)
+        );
+        assert_eq!(
+            digest_for(
+                &extract_digests(&flutter),
+                "flutter_windows_3.50.1-stable.zip"
+            )
+            .as_deref(),
             Some(hash)
         );
         // 非摘要值不应被误识别。

@@ -8,6 +8,7 @@ use std::fmt;
 use serde_norway::Value;
 
 use crate::models::*;
+use crate::win::hash;
 use crate::yaml::{as_list, as_map, bool_value, int_value, named_entries, string_list, string_map};
 
 /// 工具链配置校验失败。
@@ -451,7 +452,11 @@ fn parse_artifacts(
             ));
             continue;
         }
-        let sha256 = scope_map.text("sha256").filter(|value| !value.is_empty());
+        let sha256 = parse_sha256(
+            scope_map.text("sha256").as_deref(),
+            errors,
+            &format!("{context}.{}.sha256", scope.as_str()),
+        );
         let checksums = parse_checksums(
             scope_map.get("checksums"),
             errors,
@@ -468,6 +473,22 @@ fn parse_artifacts(
         ));
     }
     result
+}
+
+/// 解析固定哈希或哈希模板：不含模板变量时必须是 64 位十六进制 SHA-256。
+fn parse_sha256(raw: Option<&str>, errors: &mut Vec<String>, context: &str) -> Option<String> {
+    let value = raw?.trim();
+    if value.is_empty() {
+        return None;
+    }
+    if !value.contains("{{") {
+        if !hash::is_sha256(value) {
+            errors.push(format!("{context} 必须是 64 位十六进制 SHA-256"));
+            return None;
+        }
+        return Some(value.to_ascii_lowercase());
+    }
+    Some(value.to_string())
 }
 
 fn parse_checksums(
@@ -755,11 +776,20 @@ fn parse_addons(raw: Option<&Value>, errors: &mut Vec<String>) -> Vec<ToolAddon>
         let url = map.text("url");
         let target = map.text("target");
         let script = map.text("script");
-
         if id.is_empty() {
             errors.push("addons 项缺少 id".to_string());
             continue;
         }
+        let sha256 = parse_sha256(
+            map.text("sha256").as_deref(),
+            errors,
+            &format!("addons.{id}.sha256"),
+        );
+        let checksums = parse_checksums(
+            map.get("checksums"),
+            errors,
+            &format!("addons.{id}.checksums"),
+        );
 
         let has_script = script
             .as_deref()
@@ -787,6 +817,8 @@ fn parse_addons(raw: Option<&Value>, errors: &mut Vec<String>) -> Vec<ToolAddon>
             target,
             strip_root: map.text("stripRoot"),
             script: if has_script { script } else { None },
+            sha256,
+            checksums,
             id,
         });
     }

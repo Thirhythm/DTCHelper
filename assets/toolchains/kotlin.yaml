@@ -44,6 +44,8 @@ artifacts:
   user:
     fileName: 'kotlin-compiler-{{version}}.zip'
     url: '{{mirror}}/v{{version}}/{{fileName}}'
+    checksums:
+      url: '{{mirror}}/v{{version}}/{{fileName}}.sha256'
 
 install:
   user:

@@ -58,65 +58,78 @@ pub fn is_sha256(value: &str) -> bool {
 
 /// 从校验文件文本中提取指定文件的 SHA-256。
 ///
-/// 兼容三种常见写法：
-/// - GNU 校验文件：`<hash>  <文件名>` 或 `<hash> *<文件名>`
-/// - BSD 校验文件：`SHA256 (<文件名>) = <hash>`
+/// 兼容常见写法：
+/// - GNU 校验文件：`<hash>  <文件名>`、`<hash> *<文件名>`（文件名可包含空格）
+/// - BSD 校验文件：`SHA256 (<文件名>) = <hash>`（前缀不区分大小写）
 /// - 只包含一个哈希的 `.sha256` 文件
 ///
-/// `file_name` 为空或校验文件中未声明文件名时，退化为返回第一个哈希。
+/// 自动忽略 UTF-8 BOM、注释与空行；`file_name` 为空或校验文件中未声明文件名时，
+/// 退化为返回第一个哈希。
 pub fn find_sha256(text: &str, file_name: &str) -> Option<String> {
-    let target = file_name
-        .trim()
-        .trim_start_matches('*')
-        .rsplit(['\\', '/'])
-        .next()
-        .unwrap_or_default()
-        .to_lowercase();
+    let target = basename(file_name.trim().trim_start_matches('*'));
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut single: Option<String> = None;
 
     for raw_line in text.lines() {
-        let line = raw_line.trim();
+        let line = raw_line.trim_start_matches('\u{feff}').trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some(rest) = line.strip_prefix("SHA256 (") {
-            if let Some((name, hash)) = rest.split_once(") = ") {
-                let hash = hash.trim();
-                if is_sha256(hash) && (target.is_empty() || name.eq_ignore_ascii_case(&target)) {
-                    return Some(hash.to_lowercase());
-                }
+        if let Some((name, hash)) = parse_bsd_line(line) {
+            if target.is_empty() || name.eq_ignore_ascii_case(&target) {
+                return Some(hash);
             }
             continue;
         }
 
-        let mut parts = line.split_whitespace();
-        let Some(hash) = parts.next() else {
+        let Some(split) = line.find(char::is_whitespace) else {
+            if is_sha256(line) && single.is_none() {
+                single = Some(line.to_ascii_lowercase());
+            }
             continue;
         };
+        let hash = &line[..split];
         if !is_sha256(hash) {
             continue;
         }
-        match parts.next() {
-            Some(name) => {
-                let name = name
-                    .trim_start_matches('*')
-                    .rsplit(['\\', '/'])
-                    .next()
-                    .unwrap_or_default()
-                    .to_lowercase();
-                if target.is_empty() || name == target {
-                    return Some(hash.to_lowercase());
-                }
+        let rest = line[split..].trim();
+        if rest.is_empty() {
+            if single.is_none() {
+                single = Some(hash.to_ascii_lowercase());
             }
-            None => {
-                if single.is_none() {
-                    single = Some(hash.to_lowercase());
-                }
-            }
+            continue;
+        }
+        let name = basename(rest.strip_prefix('*').unwrap_or(rest));
+        if target.is_empty() || name.eq_ignore_ascii_case(&target) {
+            return Some(hash.to_ascii_lowercase());
         }
     }
 
     single
+}
+
+/// 解析 BSD 风格校验行：`SHA256 (<文件名>) = <hash>`。
+fn parse_bsd_line(line: &str) -> Option<(&str, String)> {
+    let open = line.find('(')?;
+    if !line[..open].trim().eq_ignore_ascii_case("SHA256") {
+        return None;
+    }
+    let close = line[open + 1..].find(')')? + open + 1;
+    let name = line[open + 1..close].trim();
+    let hash = line[close + 1..].trim().strip_prefix('=')?.trim();
+    if !is_sha256(hash) {
+        return None;
+    }
+    Some((name, hash.to_ascii_lowercase()))
+}
+
+fn basename(value: &str) -> String {
+    value
+        .rsplit(['\\', '/'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_string()
 }
 
 #[cfg(test)]
@@ -180,5 +193,22 @@ mod tests {
         assert_eq!(find_sha256(&text, "").as_deref(), Some(HASH_A));
         assert_eq!(find_sha256("not a hash file\n", "anything.zip"), None);
         assert_eq!(find_sha256("", "anything.zip"), None);
+    }
+
+    #[test]
+    fn tolerates_bom_spaces_and_bsd_case() {
+        let text = format!(
+            "\u{feff}{HASH_A}  my file.zip\r\n\
+             {HASH_B}\t*demo\\sub dir.zip\r\n\
+             sha256 (Legacy Tool.exe) = {HASH_C}\r\n\
+             {HASH_D}  ./nested/app.zip\r\n"
+        );
+        assert_eq!(find_sha256(&text, "my file.zip").as_deref(), Some(HASH_A));
+        assert_eq!(find_sha256(&text, "sub dir.zip").as_deref(), Some(HASH_B));
+        assert_eq!(
+            find_sha256(&text, "legacy tool.exe").as_deref(),
+            Some(HASH_C)
+        );
+        assert_eq!(find_sha256(&text, "app.zip").as_deref(), Some(HASH_D));
     }
 }

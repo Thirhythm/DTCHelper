@@ -47,6 +47,8 @@ artifacts:
   user:
     fileName: 'pycharm-{{version}}.win.zip'
     url: '{{mirror}}/python/{{fileName}}'
+    checksums:
+      url: '{{mirror}}/python/{{fileName}}.sha256'
 
 install:
   user:

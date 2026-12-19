@@ -670,12 +670,18 @@ fn apply_checksum(
     variables.push(("fileName".to_string(), artifact.file_name.clone()));
 
     if let Some(template) = sha256_template {
-        let value = render_template(template, &variables)
-            .map_err(TaskError::failed)?
-            .trim()
-            .to_lowercase();
+        let rendered = render_template(template, &variables).map_err(TaskError::failed)?;
+        let trimmed = rendered.trim();
+        let lower = trimmed.to_ascii_lowercase();
+        let value = lower.strip_prefix("sha256:").unwrap_or(&lower).trim();
         if !value.is_empty() {
-            artifact.sha256 = Some(value);
+            if !hash::is_sha256(value) {
+                return Err(TaskError::failed(format!(
+                    "{} 的 SHA-256 配置无效（需要 64 位十六进制）：{trimmed}",
+                    tool.name
+                )));
+            }
+            artifact.sha256 = Some(value.to_string());
         }
     }
 

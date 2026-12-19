@@ -490,6 +490,10 @@ pub struct ToolAddon {
     pub target: Option<String>,
     pub strip_root: Option<String>,
     pub script: Option<String>,
+    /// 直接给出期望的 SHA-256（模板）。
+    pub sha256: Option<String>,
+    /// 从校验文件读取 SHA-256。
+    pub checksums: Option<ChecksumConfig>,
 }
 
 impl ToolAddon {

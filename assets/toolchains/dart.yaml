@@ -35,6 +35,8 @@ artifacts:
   user:
     fileName: 'dartsdk-windows-x64-release.zip'
     url: '{{mirror}}/channels/stable/release/{{version}}/sdk/{{fileName}}'
+    checksums:
+      url: '{{mirror}}/channels/stable/release/{{version}}/sdk/{{fileName}}.sha256sum'
 
 install:
   user:

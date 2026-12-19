@@ -299,6 +299,69 @@ fn reports_invalid_artifacts_checksums() {
 }
 
 #[test]
+fn parses_addon_sha256_and_checksums() {
+    let tool = parse_extra(
+        "addons:\n\
+         \x20 templates:\n\
+         \x20   url: '{{mirror}}/templates-{{version}}.zip'\n\
+         \x20   target: '{{installDir}}/templates'\n\
+         \x20   sha256: '0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef'\n\
+         \x20   checksums:\n\
+         \x20     url: '{{mirror}}/SHA256SUMS'\n\
+         \x20     file: 'templates-{{version}}.zip'\n",
+    );
+    let addon = tool.addons.first().expect("应解析出附加组件");
+    assert_eq!(
+        addon.sha256.as_deref(),
+        Some("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef")
+    );
+    let checksums = addon
+        .checksums
+        .as_ref()
+        .expect("应解析出附加组件校验文件配置");
+    assert_eq!(checksums.url, "{{mirror}}/SHA256SUMS");
+    assert_eq!(checksums.file.as_deref(), Some("templates-{{version}}.zip"));
+}
+
+#[test]
+fn reports_invalid_sha256_and_addon_checksums() {
+    let invalid_artifact = parse_errors(&minimal(
+        "artifacts:\n\
+         \x20 user:\n\
+         \x20   fileName: demo.zip\n\
+         \x20   sha256: not-a-hash\n",
+    ));
+    assert!(
+        invalid_artifact
+            .iter()
+            .any(|error| error == "artifacts.user.sha256 必须是 64 位十六进制 SHA-256"),
+        "实际：{invalid_artifact:#?}"
+    );
+
+    let invalid_addon = parse_errors(&minimal(
+        "addons:\n\
+         \x20 templates:\n\
+         \x20   url: '{{mirror}}/t.zip'\n\
+         \x20   target: '{{installDir}}'\n\
+         \x20   sha256: abc\n\
+         \x20   checksums:\n\
+         \x20     file: t.zip\n",
+    ));
+    assert!(
+        invalid_addon
+            .iter()
+            .any(|error| error == "addons.templates.sha256 必须是 64 位十六进制 SHA-256"),
+        "实际：{invalid_addon:#?}"
+    );
+    assert!(
+        invalid_addon
+            .iter()
+            .any(|error| error == "addons.templates.checksums 缺少 url"),
+        "实际：{invalid_addon:#?}"
+    );
+}
+
+#[test]
 fn reports_unknown_default_mirror() {
     let errors = parse_errors(&minimal("defaultMirror: missing\n"));
     assert!(
