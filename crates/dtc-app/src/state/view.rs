@@ -98,6 +98,53 @@ pub(super) fn refresh_rows(ui: &AppWindow, inner: &Arc<Mutex<Inner>>) {
     }
 }
 
+/// 任务进度只影响单张工具卡片：按工具 id 定位并就地更新对应行，避免重建两页列表。
+pub(super) fn refresh_tool_row(inner: &Arc<Mutex<Inner>>, tool_id: &str) {
+    let Ok(inner) = inner.lock() else {
+        return;
+    };
+    let Some(tool) = inner
+        .registry
+        .tools()
+        .iter()
+        .find(|tool| tool.id == tool_id)
+    else {
+        return;
+    };
+    let record = inner.settings.install_of(&tool.id);
+    let next = tool_row(tool, &inner, record);
+    ROW_MODELS.with(|models| {
+        let models = models.borrow();
+        let Some(models) = models.as_ref() else {
+            return;
+        };
+        for model in [&models.home, &models.install] {
+            let Some(vec_model) = model.as_any().downcast_ref::<VecModel<ListRow>>() else {
+                continue;
+            };
+            for row_index in 0..vec_model.row_count() {
+                let Some(row) = vec_model.row_data(row_index) else {
+                    continue;
+                };
+                if row.kind != 1 {
+                    continue;
+                }
+                let Some(tools) = row.tools.as_any().downcast_ref::<VecModel<ToolRow>>() else {
+                    continue;
+                };
+                for col in 0..tools.row_count() {
+                    let Some(current) = tools.row_data(col) else {
+                        continue;
+                    };
+                    if current.id == next.id && current != next {
+                        tools.set_row_data(col, next.clone());
+                    }
+                }
+            }
+        }
+    });
+}
+
 /// 就地更新行模型：结构不变时逐行写入数据。
 /// 整体替换模型会让 ListView 清空内部布局状态（偏移、行高缓存），下载进度这类高频刷新
 /// 会导致列表跳动并无法滚动，因此只在行结构真的变化时才整体替换。

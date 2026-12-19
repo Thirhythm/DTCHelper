@@ -9,7 +9,7 @@ rust-version = "1.85"
 publish = false
 
 [workspace.dependencies]
-slint = { version = "1.19", default-features = false, features = ["std", "backend-winit", "renderer-software", "compat-1-18", "raw-window-handle-06"] }
+slint = { version = "1.19", default-features = false, features = ["std", "backend-winit", "renderer-femtovg", "renderer-software", "compat-1-18", "raw-window-handle-06"] }
 slint-build = "1.19"
 winreg = "0.55"
 serde_norway = "0.9"
@@ -24,7 +24,7 @@ rfd = "0.15"
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_UI_WindowsAndMessaging", "Win32_Globalization", "Win32_System_SystemInformation", "Win32_System_LibraryLoader"] }
 
 [profile.release]
-opt-level = "z"
+opt-level = 3
 lto = true
 codegen-units = 1
 strip = true

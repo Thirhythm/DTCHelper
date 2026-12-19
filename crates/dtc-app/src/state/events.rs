@@ -159,12 +159,22 @@ pub(super) fn emit_event(ui: &Ui, inner: &Arc<Mutex<Inner>>, event: AppEvent) {
 
 /// 界面线程内的唯一归约入口：先更新状态，再按事件需要集中刷新界面。
 pub(super) fn dispatch_event(ui: &Ui, inner: &Arc<Mutex<Inner>>, event: AppEvent) {
+    // 任务进度高频到达，记下工具 id 以定向更新单张卡片。
+    let task_tool = match &event {
+        AppEvent::TaskUpdated(snapshot) => Some(snapshot.id.clone()),
+        _ => None,
+    };
     let refresh = apply_event(inner, event);
-    if refresh.is_empty() {
+    if refresh.is_empty() && task_tool.is_none() {
         return;
     }
     if let Some(ui) = ui.upgrade() {
-        refresh_ui(&ui, inner, refresh);
+        if let Some(tool_id) = task_tool {
+            refresh_tool_row(inner, &tool_id);
+        }
+        if !refresh.is_empty() {
+            refresh_ui(&ui, inner, refresh);
+        }
     }
 }
 
@@ -190,7 +200,8 @@ fn apply_event(inner: &Arc<Mutex<Inner>>, event: AppEvent) -> Refresh {
                     None => state.tasks.push(snapshot),
                 }
             }
-            Refresh::ROWS.union(Refresh::TASKS)
+            // 卡片由 dispatch_event 定向刷新，这里不再重建整页行模型。
+            Refresh::TASKS
         }
         AppEvent::ToolDetected(info) => {
             if let Ok(mut state) = inner.lock() {
@@ -757,7 +768,7 @@ mod tests {
             &inner,
             AppEvent::TaskUpdated(task_snapshot("node", TaskStatus::Running)),
         );
-        assert!(refresh.contains(Refresh::ROWS));
+        assert!(!refresh.contains(Refresh::ROWS));
         assert!(refresh.contains(Refresh::TASKS));
         apply_event(
             &inner,
